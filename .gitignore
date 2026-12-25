@@ -1,0 +1,7 @@
+# build output
+build/
+
+# Game files from the 2018 disk image: not redistributed here, see README
+original/
+*.po
+*.2mg
