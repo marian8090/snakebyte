@@ -23,6 +23,9 @@
 #ifndef TRACE_SOUND
 #define TRACE_SOUND()
 #endif
+#ifndef MENU_MS
+#define MENU_MS 8000
+#endif
 #ifndef NO_WAIT
 #define NO_WAIT 0
 #endif
@@ -45,7 +48,11 @@ typedef struct { int x, y, dx, dy; } Plum;
 static uint8_t grid[GRID][GRID];            /* lo-res colors, [y][x] */
 static uint8_t screen[LINES][GRID];         /* hi-res bytes, [line][column] */
 static uint8_t title[LINES][GRID];
-static bool show_title, dirty = true, color_mode;
+static bool show_title, dirty = true;
+
+/* What the V key switches: COLOR and CRT can be combined. */
+enum { COLOR = 1, CRT = 2 };
+static int view;
 
 static int head_x, head_y, head_dir, tail_x, tail_y;
 static int grow_count, timer_left, time_limit, level_time, speed;
@@ -149,7 +156,7 @@ static double play(void)
 
 static SDL_Window *window;
 static SDL_Renderer *renderer;
-static SDL_Texture *pixels;
+static SDL_Texture *pixels, *beam, *scanlines, *glow;
 
 /* Largest picture made of whole screen pixels: every dot (half an Apple II
  * pixel) is sx wide and every line sy high. By NTSC timing (14.318 MHz dots,
@@ -191,20 +198,17 @@ static uint32_t artifact_color(const uint8_t *row, int x)
     #undef LIT
 }
 
-static void present(void)
+static void draw_dots(uint32_t rgb[LINES][DOTS])
 {
-    static uint32_t rgb[LINES][DOTS];
     const uint32_t green = 0xFF33FF33, white = 0xFFFFFFFF, off = 0xFF000000;
-    dirty = false;
-    if (!renderer) return;
     for (int y = 0; y < LINES; y++) {
         const uint8_t *row = show_title ? title[y] : screen[y];
+        bool text = !show_title && y >= GRID * 4;
         for (int x = 0; x < DOTS; x++) rgb[y][x] = off;
         for (int c = 0; c < GRID; c++)
             for (int b = 0; b < 7; b++) {
-                uint32_t on = row[c] >> b & 1 ? green : 0;
-                if (color_mode && !show_title && y >= GRID * 4) on = on ? white : 0;    /* text */
-                else if (color_mode) on = artifact_color(row, c * 7 + b);
+                uint32_t on = row[c] >> b & 1 ? (view & COLOR ? white : green) : 0;
+                if ((view & COLOR) && !text) on = artifact_color(row, c * 7 + b);
                 if (on) {
                     int x = c * 14 + b * 2 + (row[c] >> 7);
                     rgb[y][x] = on;
@@ -212,13 +216,123 @@ static void present(void)
                 }
             }
     }
+}
+
+static SDL_Texture *new_texture(int w, int h, SDL_BlendMode blend, SDL_ScaleMode scale)
+{
+    SDL_Texture *t = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w, h);
+    if (t) {
+        SDL_SetTextureBlendMode(t, blend);
+        SDL_SetTextureScaleMode(t, scale);
+    }
+    return t;
+}
+
+/* The CRT look: dots with soft edges, a round beam that leaves dark gaps
+ * between the lines, and a glow around whatever is lit. */
+enum { MAX_SX = 16, GLOW_W = DOTS / 4, GLOW_H = LINES / 2, GLOW_R = 3 };
+
+static bool crt_setup(int sx, int sy)
+{
+    static int old_sx, old_sy;
+    if (sx == old_sx && sy == old_sy) return beam && scanlines && glow;
+    old_sx = sx;
+    old_sy = sy;
+    if (beam) SDL_DestroyTexture(beam);
+    if (scanlines) SDL_DestroyTexture(scanlines);
+    if (!glow) glow = new_texture(GLOW_W, GLOW_H, SDL_BLENDMODE_ADD, SDL_ScaleModeLinear);
+    beam = new_texture(DOTS * sx, LINES, SDL_BLENDMODE_NONE, SDL_ScaleModeNearest);
+    scanlines = new_texture(1, LINES * sy, SDL_BLENDMODE_MOD, SDL_ScaleModeNearest);
+    if (!beam || !scanlines || !glow) return false;
+
+    uint32_t *line = malloc(sizeof *line * (size_t)(LINES * sy));
+    if (!line) return false;
+    for (int y = 0; y < LINES * sy; y++) {
+        double d = ((y % sy) + 0.5) / sy - 0.5;
+        double light = sy < 3 ? (y % sy ? 0.45 : 1) : 0.15 + 0.85 * exp(-d * d / (2 * 0.22 * 0.22));
+        line[y] = 0xFF000000 | (uint32_t)(255 * light) * 0x010101u;
+    }
+    SDL_UpdateTexture(scanlines, NULL, line, sizeof *line);
+    free(line);
+    return true;
+}
+
+static void draw_crt(uint32_t rgb[LINES][DOTS], const SDL_Rect *r)
+{
+    static uint32_t out[DOTS * MAX_SX], halo[GLOW_H][GLOW_W];
+    static int light[2][GLOW_H][GLOW_W][3];
+    int sx = r->w / DOTS;
+    uint32_t weight[MAX_SX][3];
+    void *to;
+    int pitch;
+
+    /* Each dot blends into its neighbors, from its center outwards. */
+    for (int i = 0; i < sx; i++) {
+        double sum = 0, w[3];
+        for (int k = 0; k < 3; k++) {
+            double d = (i + 0.5) / sx - 0.5 - (k - 1);
+            sum += w[k] = exp(-d * d / (2 * 0.45 * 0.45));
+        }
+        for (int k = 0; k < 3; k++) weight[i][k] = (uint32_t)(256 * w[k] / sum);
+    }
+    if (SDL_LockTexture(beam, NULL, &to, &pitch) < 0) return;
+    memset(light, 0, sizeof light);
+    for (int y = 0; y < LINES; y++) {
+        for (int x = 0; x < DOTS; x++) {
+            uint32_t a = x ? rgb[y][x - 1] : 0, b = rgb[y][x], c = x + 1 < DOTS ? rgb[y][x + 1] : 0;
+            for (int i = 0; i < sx; i++) {
+                if (a == b && b == c) { out[x * sx + i] = b | 0xFF000000; continue; }
+                /* Red and blue together, then green. The weights add up to 256. */
+                uint32_t u = weight[i][0], v = weight[i][1], w = weight[i][2];
+                uint32_t rb = (a & 0xFF00FF) * u + (b & 0xFF00FF) * v + (c & 0xFF00FF) * w;
+                uint32_t g = (a & 0x00FF00) * u + (b & 0x00FF00) * v + (c & 0x00FF00) * w;
+                out[x * sx + i] = 0xFF000000 | (rb >> 8 & 0xFF00FF) | (g >> 8 & 0x00FF00);
+            }
+            for (int ch = 0; ch < 3; ch++)
+                light[0][y / 2][x / 4][ch] += b >> (16 - 8 * ch) & 255;         /* 8 dots each */
+        }
+        memcpy((char *)to + y * pitch, out, sizeof *out * (size_t)r->w);
+    }
+    SDL_UnlockTexture(beam);
+
+    /* Blur the glow sideways, then up and down. */
+    for (int pass = 0; pass < 2; pass++)
+        for (int y = 0; y < GLOW_H; y++)
+            for (int x = 0; x < GLOW_W; x++)
+                for (int ch = 0; ch < 3; ch++) {
+                    int sum = 0;
+                    for (int k = -GLOW_R; k <= GLOW_R; k++) {
+                        int u = pass ? x : x + k, v = pass ? y + k : y;
+                        if (u >= 0 && u < GLOW_W && v >= 0 && v < GLOW_H)
+                            sum += light[pass][v][u][ch] * (GLOW_R + 1 - abs(k));
+                    }
+                    if (pass == 0) light[1][y][x][ch] = sum / 16;
+                    else halo[y][x] = (ch ? halo[y][x] : 0xFF) << 8 | (uint32_t)(sum / 16 / 8 * 2 / 5);
+                }
+    SDL_UpdateTexture(glow, NULL, halo, sizeof halo[0]);
+
+    SDL_RenderCopy(renderer, beam, NULL, r);
+    SDL_RenderCopy(renderer, scanlines, NULL, r);
+    SDL_RenderCopy(renderer, glow, NULL, r);
+}
+
+static void present(void)
+{
+    static uint32_t rgb[LINES][DOTS];
+    dirty = false;
+    if (!renderer) return;
     int w, h;
     SDL_GetRendererOutputSize(renderer, &w, &h);
     SDL_Rect r = picture_rect(w, h);
-    SDL_UpdateTexture(pixels, NULL, rgb, sizeof rgb[0]);
+    draw_dots(rgb);
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderClear(renderer);
-    SDL_RenderCopy(renderer, pixels, NULL, &r);
+    if ((view & CRT) && r.w >= DOTS && r.w / DOTS <= MAX_SX && crt_setup(r.w / DOTS, r.h / LINES)) {
+        draw_crt(rgb, &r);
+    } else {
+        SDL_UpdateTexture(pixels, NULL, rgb, sizeof rgb[0]);
+        SDL_RenderCopy(renderer, pixels, NULL, &r);
+    }
     SDL_RenderPresent(renderer);
 }
 
@@ -237,6 +351,8 @@ static void quit_game(void)
     update_high_score();
     exit(0);
 }
+
+static double last_hotkey;          /* when get_key() last handled a key itself */
 
 /* Wait for a new key press until `deadline`. False if there was none.
  * Auto-repeat is ignored. Keys that work everywhere are handled here. */
@@ -263,9 +379,11 @@ static bool get_key(double deadline, Key *k)
         k->ctrl = e.key.keysym.mod & KMOD_CTRL;
         if (k->code >= SDL_SCANCODE_LCTRL && k->code <= SDL_SCANCODE_RGUI) continue;
         if (k->ctrl && k->sym == SDLK_q) quit_game();
+        last_hotkey = now_ms();
         if (k->ctrl && k->sym == SDLK_s) { muted = !muted; continue; }
         if (k->sym == SDLK_v && !k->ctrl) {
-            color_mode = !color_mode;
+            static const int next[4] = {CRT, COLOR | CRT, COLOR, 0};
+            view = next[view];
             dirty = true;
             save_settings();
             continue;
@@ -354,7 +472,7 @@ static void print_status(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* Saved file: the high score, then 1 for color or 0 for green         */
+/* Saved file: the high score, then the view (COLOR + CRT)             */
 
 static char high_score_path[1024];
 
@@ -366,9 +484,9 @@ static void load_settings(void)
     SDL_free(dir);
     FILE *f = fopen(high_score_path, "r");
     if (!f) return;
-    int color = 0;
-    if (fscanf(f, "%u %d", &high_score, &color) < 1) high_score = 0;
-    color_mode = color == 1;
+    int v = 0;
+    if (fscanf(f, "%u %d", &high_score, &v) < 1) high_score = 0;
+    view = v & (COLOR | CRT);
     fclose(f);
 }
 
@@ -376,7 +494,7 @@ static void save_settings(void)
 {
     FILE *f = high_score_path[0] ? fopen(high_score_path, "w") : NULL;
     if (!f) return;
-    fprintf(f, "%u\n%d\n", high_score, color_mode);
+    fprintf(f, "%u\n%d\n", high_score, view);
     fclose(f);
 }
 
@@ -830,6 +948,17 @@ static int crash_prompt(void)
     }
 }
 
+/* Wait for a key for 8 seconds, starting again after keys such as V. */
+static bool get_menu_key(Key *k)
+{
+    double end = now_ms() + MENU_MS;
+    while (!get_key(end, k)) {
+        if (last_hotkey + MENU_MS <= end) return false;
+        end = last_hotkey + MENU_MS;
+    }
+    return true;
+}
+
 /* Ask for the number of plums. No answer for 8 seconds starts the demo. */
 static void title_menu(void)
 {
@@ -839,10 +968,8 @@ static void title_menu(void)
     if (!demo_shown) { demo_shown = true; return; }
 prompt:
     clear_row(23);
-    print_at(0, 23, "V: COLOR", false);
-    print_at(10, 23, "HOW MANY PLUMS (0-4)?", false);
-    print_at(33, 23, "Q: QUIT", false);
-    while (get_key(now_ms() + 8000, &k)) {
+    print_at(1, 23, "HOW MANY PLUMS (0-4)?  V:SCREEN  Q:QUIT", false);
+    while (get_menu_key(&k)) {
         int n = -1;
         if (k.sym >= SDLK_0 && k.sym <= SDLK_4) n = k.sym - SDLK_0;
         else if (k.code == SDL_SCANCODE_0 || k.code == SDL_SCANCODE_KP_0) n = 0;
@@ -977,8 +1104,7 @@ int main(int argc, char **argv)
     /* No vsync: it would hold up the keyboard. */
     renderer = SDL_CreateRenderer(window, -1, 0);
     if (!renderer) fail("cannot create a renderer");
-    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "nearest");
-    pixels = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, DOTS, LINES);
+    pixels = new_texture(DOTS, LINES, SDL_BLENDMODE_NONE, SDL_ScaleModeNearest);
     if (!pixels) fail("cannot create a texture");
 
     SDL_AudioSpec want = {.freq = RATE, .format = AUDIO_F32SYS, .channels = 1, .samples = 256,

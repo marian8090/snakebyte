@@ -57,7 +57,7 @@ A C port for Linux, in green monochrome or color. Needs a C compiler and SDL2.
 | IJKM or WASD | Steer up, left, right, down (IJKM) or up, left, down, right (WASD) |
 | C (menu) | Switch the arrows to up/down/left/right and back |
 | Ctrl-C (menu) | Cheat mode: no snakes are lost |
-| V | Switch between green and color at any time; the choice is saved |
+| V | Change the screen at any time: green, green CRT, color, color CRT; the choice is saved |
 | Esc | Pause; then Q quits, any other key continues |
 | Q (menu) | Quit |
 | Space, N, Q (after a crash) | Try again, next level, menu |
@@ -66,7 +66,8 @@ A C port for Linux, in green monochrome or color. Needs a C compiler and SDL2.
 | F11 | Full screen (the default) or window |
 | Ctrl-Q | Quit at any time |
 
-The picture is scaled by whole numbers only, close to the shape it had on an
+The CRT screens add scanlines, soft dots and a glow; the other two are exact
+pixels. The picture is scaled by whole numbers only, close to the shape it had on an
 Apple II monitor (about 5:4), so a small window may show wide black borders.
 
 Rules, graphics, speed and sound follow the 6502 code, down to the timing of the
