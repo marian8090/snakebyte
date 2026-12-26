@@ -29,6 +29,9 @@ canvas.addEventListener('pointerdown', e => {
   canvas.focus();
   if (game && e.pointerType === 'touch') game._web_tap(e.clientX / innerWidth, !e.isPrimary);
 });
+// Leave F11 to the browser; the game would swallow it. Full screen has exact pixels.
+addEventListener('keydown', e => { if (e.key === 'F11') e.stopImmediatePropagation(); }, true);
+matchMedia('(display-mode: fullscreen)').addEventListener('change', () => { if (game) game._web_redraw(); });
 document.addEventListener('visibilitychange', () => { if (document.hidden && game) game._web_hidden(); });
 </script>
 </body>

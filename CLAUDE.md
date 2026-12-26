@@ -38,11 +38,15 @@ static files only.
   nothing unless C in the menu switches to four-way arrows.
 - Key auto-repeat and presses that change nothing are dropped on purpose. The
   original queued them, which made it feel slow on modern keyboards.
-- The picture is scaled by whole numbers only, near 5:4 (a line is 7/3 as high as a
-  dot is wide). A window under 560 pixels wide is the only exception.
+- The picture is 5:4 (a line is 7/3 as high as a dot is wide). In full screen it is
+  scaled by whole numbers only, as near to 5:4 as that allows. In a window it fills
+  the space at exactly 5:4, smoothly scaled. `full_screen()` tells which applies.
 - V goes through green, green CRT, color, color CRT. The two plain screens must
-  stay exact pixels with no blending. Colors are those of AppleWin's "Composite
+  stay exact pixels with no blending in full screen. Colors are those of AppleWin's "Composite
   Idealized" mode.
+- M mutes, separately for the demo and the game, so it cannot steer: WASD
+  replaces the original's IJKM for four directions. The demo's key
+  line in row 23 is not in the original, so leave that row out of comparisons.
 - The web page shows the game and nothing else. Browser differences go behind
   `WEB` or `#if WEB`.
 

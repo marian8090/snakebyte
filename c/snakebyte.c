@@ -63,7 +63,8 @@ static int view;
 static int head_x, head_y, head_dir, tail_x, tail_y;
 static int grow_count, timer_left, time_limit, level_time, speed;
 static int turn_click, gulp_pitch;          /* sounds in progress */
-static bool belly_flag, demo_mode, demo_shown, cheat, muted;
+static bool belly_flag, demo_mode, demo_shown, cheat, muted, demo_muted, paused;
+static enum { ASK_NOTHING, ASK_PLUMS, ASK_CRASH } asking;
 static bool classic_arrows = true;          /* left/right turn the snake */
 static int num_plums, level_index, level_shown, rnd;
 static int apples_left, apples_shown, apples_eaten, apples_quota;
@@ -88,6 +89,12 @@ static double play_left;            /* cycles to the next flip, or of the tail *
 static bool cone;
 static SDL_AudioDeviceID audio;
 
+/* The demo is running, not the menu, which also has demo_mode set. */
+static bool in_demo(void)
+{
+    return demo_mode && asking != ASK_PLUMS;
+}
+
 static void render_sound(float *out, int count, double rate)
 {
     static float last_in, last_out;
@@ -106,7 +113,7 @@ static void render_sound(float *out, int count, double rate)
         float in = (float)(high / sample);
         last_out = in - last_in + 0.998f * last_out;    /* remove DC */
         last_in = in;
-        out[i] = muted ? 0 : 0.2f * last_out;
+        out[i] = (in_demo() ? demo_muted : muted) ? 0 : 0.2f * last_out;
     }
 }
 
@@ -207,16 +214,26 @@ static double play(void)
 
 static SDL_Window *window;
 static SDL_Renderer *renderer;
-static SDL_Texture *pixels, *beam, *scanlines, *glow;
+static SDL_Texture *pixels, *beam, *scanlines, *glow, *exact;
 
-/* Largest picture made of whole screen pixels: every dot (half an Apple II
- * pixel) is sx wide and every line sy high. By NTSC timing (14.318 MHz dots,
- * 12.27 MHz for square pixels) a line is 7/3 as high as a dot is wide; sy may
- * be off by -15% to +8% to allow a larger sx. */
-static SDL_Rect picture_rect(int w, int h)
+#if WEB
+EM_JS(int, web_full_screen, (void), {
+    return !!document.fullscreenElement || matchMedia('(display-mode: fullscreen)').matches;
+});
+static bool full_screen(void) { return web_full_screen(); }
+#else
+static bool full_screen(void) { return SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN; }
+#endif
+
+/* Where the picture goes. By NTSC timing (14.318 MHz dots, 12.27 MHz for square
+ * pixels) a line is 7/3 as high as a dot (half an Apple II pixel) is wide, which
+ * makes the picture 5:4. In a window it is as large as fits. In full screen it is
+ * made of whole screen pixels: every dot is sx wide and every line sy high, and
+ * sy may be off by -15% to +8% to allow a larger sx. */
+static SDL_Rect picture_rect(int w, int h, bool whole)
 {
     SDL_Rect r = {0, 0, 0, 0};
-    for (int sx = w / DOTS; sx > 0 && !r.w; sx--) {
+    for (int sx = w / DOTS; whole && sx > 0 && !r.w; sx--) {
         double ideal = sx * 7 / 3.0, best = INFINITY;
         for (int sy = 1; sy * LINES <= h; sy++) {
             if (sy < ideal * 0.85 || sy > ideal * 1.08 || fabs(sy - ideal) >= best) continue;
@@ -225,7 +242,7 @@ static SDL_Rect picture_rect(int w, int h)
             r.h = sy * LINES;
         }
     }
-    if (!r.w) {                                 /* tiny window: just fit */
+    if (!r.w) {                                 /* a window, or a tiny screen */
         double scale = fmin(w / 5.0, h / 4.0);
         r.w = (int)(5 * scale);
         r.h = (int)(4 * scale);
@@ -281,34 +298,58 @@ static SDL_Texture *new_texture(int w, int h, SDL_BlendMode blend, SDL_ScaleMode
 
 /* The CRT look: dots with soft edges, a round beam that leaves dark gaps
  * between the lines, and a glow around whatever is lit. */
-enum { MAX_SX = 16, GLOW_W = DOTS / 4, GLOW_H = LINES / 2, GLOW_R = 3 };
+enum { MAX_W = DOTS * 16, GLOW_W = DOTS / 4, GLOW_H = LINES / 2, GLOW_R = 3 };
 
 static uint32_t *beam_dots;             /* what the beam texture holds */
 static bool beam_stale;
 
-static bool crt_setup(int sx, int sy)
+/* For each column of the picture: the dot it shows, and how much of the dot
+ * before, that dot and the dot after to mix. The weights add up to 256. */
+static struct { int dot; uint32_t weight[3]; } column[MAX_W];
+
+/* Brightness of row y of the picture, h rows high. */
+static double beam_light(int y, int h)
 {
-    static int old_sx, old_sy;
-    if (sx == old_sx && sy == old_sy) return beam && scanlines && glow && beam_dots;
-    old_sx = sx;
-    old_sy = sy;
+    if (h % LINES == 0 && h / LINES < 3) return y % (h / LINES) ? 0.45 : 1;
+    int parts = h % LINES ? 16 : 1;             /* average uneven rows, or they form bands */
+    double sum = 0;
+    for (int i = 0; i < parts; i++) {
+        double line = (y + (i + 0.5) / parts) * LINES / h, d = line - floor(line) - 0.5;
+        sum += 0.15 + 0.85 * exp(-d * d / (2 * 0.22 * 0.22));
+    }
+    double contrast = fmin(1, fmax(0, (double)h / LINES - 1));  /* too small for gaps */
+    return h % LINES ? 0.6 + (sum / parts - 0.6) * contrast : sum;
+}
+
+static bool crt_setup(int w, int h)
+{
+    static int old_w, old_h;
+    if (w == old_w && h == old_h) return beam && scanlines && glow && beam_dots;
+    old_w = w;
+    old_h = h;
     if (beam) SDL_DestroyTexture(beam);
     if (scanlines) SDL_DestroyTexture(scanlines);
     if (!glow) glow = new_texture(GLOW_W, GLOW_H, SDL_BLENDMODE_ADD, SDL_ScaleModeLinear);
-    beam = new_texture(DOTS * sx, LINES, SDL_BLENDMODE_NONE, SDL_ScaleModeNearest);
-    scanlines = new_texture(1, LINES * sy, SDL_BLENDMODE_MOD, SDL_ScaleModeNearest);
+    beam = new_texture(w, LINES, SDL_BLENDMODE_NONE, SDL_ScaleModeNearest);
+    scanlines = new_texture(1, h, SDL_BLENDMODE_MOD, SDL_ScaleModeNearest);
     free(beam_dots);
-    beam_dots = malloc(sizeof *beam_dots * (size_t)(DOTS * sx * LINES));
+    beam_dots = malloc(sizeof *beam_dots * (size_t)(w * LINES));
     beam_stale = true;
     if (!beam || !scanlines || !glow || !beam_dots) return false;
 
-    uint32_t *line = malloc(sizeof *line * (size_t)(LINES * sy));
-    if (!line) return false;
-    for (int y = 0; y < LINES * sy; y++) {
-        double d = ((y % sy) + 0.5) / sy - 0.5;
-        double light = sy < 3 ? (y % sy ? 0.45 : 1) : 0.15 + 0.85 * exp(-d * d / (2 * 0.22 * 0.22));
-        line[y] = 0xFF000000 | (uint32_t)(255 * light) * 0x010101u;
+    /* Each dot blends into its neighbors, from its center outwards. */
+    for (int i = 0; i < w; i++) {
+        double pos = (i + 0.5) * DOTS / w, sum = 0, part[3];
+        column[i].dot = (int)pos;
+        for (int k = 0; k < 3; k++) {
+            double d = pos - column[i].dot - 0.5 - (k - 1);
+            sum += part[k] = exp(-d * d / (2 * 0.45 * 0.45));
+        }
+        for (int k = 0; k < 3; k++) column[i].weight[k] = (uint32_t)(256 * part[k] / sum + 1e-9);
     }
+    uint32_t *line = malloc(sizeof *line * (size_t)h);
+    if (!line) return false;
+    for (int y = 0; y < h; y++) line[y] = 0xFF000000 | (uint32_t)(255 * beam_light(y, h)) * 0x010101u;
     SDL_UpdateTexture(scanlines, NULL, line, sizeof *line);
     free(line);
     return true;
@@ -318,19 +359,8 @@ static void draw_crt(uint32_t rgb[LINES][DOTS], const SDL_Rect *r)
 {
     static uint32_t old[LINES][DOTS], halo[GLOW_H][GLOW_W];
     static int light[2][GLOW_H][GLOW_W][3];
-    int sx = r->w / DOTS;
-    uint32_t weight[MAX_SX][3];
     int first = LINES, last = -1;               /* lines that changed */
 
-    /* Each dot blends into its neighbors, from its center outwards. */
-    for (int i = 0; i < sx; i++) {
-        double sum = 0, w[3];
-        for (int k = 0; k < 3; k++) {
-            double d = (i + 0.5) / sx - 0.5 - (k - 1);
-            sum += w[k] = exp(-d * d / (2 * 0.45 * 0.45));
-        }
-        for (int k = 0; k < 3; k++) weight[i][k] = (uint32_t)(256 * w[k] / sum);
-    }
     memset(light, 0, sizeof light);
     for (int y = 0; y < LINES; y++) {
         for (int x = 0; x < DOTS; x++)
@@ -340,23 +370,22 @@ static void draw_crt(uint32_t rgb[LINES][DOTS], const SDL_Rect *r)
         memcpy(old[y], rgb[y], sizeof old[y]);
         if (first > y) first = y;
         last = y;
-        uint32_t *out = beam_dots + y * DOTS * sx;
-        for (int x = 0; x < DOTS; x++) {
+        uint32_t *out = beam_dots + y * r->w;
+        for (int i = 0; i < r->w; i++) {
+            int x = column[i].dot;
             uint32_t a = x ? rgb[y][x - 1] : 0, b = rgb[y][x], c = x + 1 < DOTS ? rgb[y][x + 1] : 0;
-            for (int i = 0; i < sx; i++) {
-                if (a == b && b == c) { out[x * sx + i] = b | 0xFF000000; continue; }
-                /* Red and blue together, then green. The weights add up to 256. */
-                uint32_t u = weight[i][0], v = weight[i][1], w = weight[i][2];
-                uint32_t rb = (a & 0xFF00FF) * u + (b & 0xFF00FF) * v + (c & 0xFF00FF) * w;
-                uint32_t g = (a & 0x00FF00) * u + (b & 0x00FF00) * v + (c & 0x00FF00) * w;
-                out[x * sx + i] = 0xFF000000 | (rb >> 8 & 0xFF00FF) | (g >> 8 & 0x00FF00);
-            }
+            if (a == b && b == c) { out[i] = b | 0xFF000000; continue; }
+            /* Red and blue together, then green. */
+            const uint32_t *w = column[i].weight;
+            uint32_t rb = (a & 0xFF00FF) * w[0] + (b & 0xFF00FF) * w[1] + (c & 0xFF00FF) * w[2];
+            uint32_t g = (a & 0x00FF00) * w[0] + (b & 0x00FF00) * w[1] + (c & 0x00FF00) * w[2];
+            out[i] = 0xFF000000 | (rb >> 8 & 0xFF00FF) | (g >> 8 & 0x00FF00);
         }
     }
     beam_stale = false;
     if (last >= 0) {
-        SDL_Rect part = {0, first, DOTS * sx, last - first + 1};
-        SDL_UpdateTexture(beam, &part, beam_dots + first * DOTS * sx, DOTS * sx * (int)sizeof *beam_dots);
+        SDL_Rect part = {0, first, r->w, last - first + 1};
+        SDL_UpdateTexture(beam, &part, beam_dots + first * r->w, r->w * (int)sizeof *beam_dots);
     }
 
     /* Blur the glow sideways, then up and down. */
@@ -380,6 +409,27 @@ static void draw_crt(uint32_t rgb[LINES][DOTS], const SDL_Rect *r)
     SDL_RenderCopy(renderer, glow, NULL, r);
 }
 
+/* Dots of uneven size would look ragged. So draw them in whole pixels, at least
+ * as large as needed, and shrink that smoothly. */
+static bool draw_smooth(const SDL_Rect *r)
+{
+    static int old_w, old_h;
+    int w = (r->w + DOTS - 1) / DOTS * DOTS, h = (r->h + LINES - 1) / LINES * LINES;
+    if (!exact || w != old_w || h != old_h) {
+        if (exact) SDL_DestroyTexture(exact);
+        exact = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, w, h);
+        if (!exact) return false;
+        SDL_SetTextureScaleMode(exact, SDL_ScaleModeLinear);
+        old_w = w;
+        old_h = h;
+    }
+    if (SDL_SetRenderTarget(renderer, exact) < 0) return false;
+    SDL_RenderCopy(renderer, pixels, NULL, NULL);
+    SDL_SetRenderTarget(renderer, NULL);
+    SDL_RenderCopy(renderer, exact, NULL, r);
+    return true;
+}
+
 static void present(void)
 {
     static uint32_t rgb[LINES][DOTS];
@@ -387,15 +437,16 @@ static void present(void)
     if (!renderer) return;
     int w, h;
     SDL_GetRendererOutputSize(renderer, &w, &h);
-    SDL_Rect r = picture_rect(w, h);
+    SDL_Rect r = picture_rect(w, h, full_screen());
     draw_dots(rgb);
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderClear(renderer);
-    if ((view & CRT) && r.w >= DOTS && r.w / DOTS <= MAX_SX && crt_setup(r.w / DOTS, r.h / LINES)) {
+    if ((view & CRT) && r.w >= DOTS && r.w <= MAX_W && r.h >= LINES && crt_setup(r.w, r.h)) {
         draw_crt(rgb, &r);
     } else {
         SDL_UpdateTexture(pixels, NULL, rgb, sizeof rgb[0]);
-        SDL_RenderCopy(renderer, pixels, NULL, &r);
+        bool whole = r.w % DOTS == 0 && r.h % LINES == 0;
+        if (whole || !draw_smooth(&r)) SDL_RenderCopy(renderer, pixels, NULL, &r);
     }
     SDL_RenderPresent(renderer);
 }
@@ -437,9 +488,9 @@ typedef struct { SDL_Keycode sym; SDL_Scancode code; bool ctrl; } Key;
 
 static void update_high_score(void);
 static void save_settings(void);
+static void print_keys(void);
 
 static bool quit_round;                 /* leave the game for the menu */
-static enum { ASK_NOTHING, ASK_PLUMS, ASK_CRASH } asking;
 
 /* A web page cannot close itself, so there it returns to the menu. */
 static void quit_game(void)
@@ -475,7 +526,6 @@ static bool get_key(double deadline, Key *k)
         if (k->code >= SDL_SCANCODE_LCTRL && k->code <= SDL_SCANCODE_RGUI) continue;
         if (k->ctrl && k->sym == SDLK_q) { quit_game(); return true; }
         last_hotkey = now_ms();
-        if (k->ctrl && k->sym == SDLK_s) { muted = !muted; continue; }
         if (k->sym == SDLK_v && !k->ctrl) {
             static const int next[4] = {CRT, COLOR | CRT, COLOR, 0};
             view = next[view];
@@ -483,7 +533,15 @@ static bool get_key(double deadline, Key *k)
             save_settings();
             continue;
         }
-        if (k->sym == SDLK_F11 && WEB) continue;       /* the page has a button */
+        /* Demo and game have a mute each. The menu makes no sound to mute. */
+        if (k->sym == (k->ctrl ? SDLK_s : SDLK_m) && asking != ASK_PLUMS) {
+            bool *mute = in_demo() ? &demo_muted : &muted;
+            *mute = !*mute;
+            print_keys();
+            save_settings();
+            continue;
+        }
+        if (k->sym == SDLK_F11 && WEB) continue;       /* up to the browser */
         if (k->sym == SDLK_F11) {
             bool full = SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP;
             SDL_SetWindowFullscreen(window, full ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
@@ -549,6 +607,17 @@ static void clear_row(int row)
     dirty = true;
 }
 
+/* The bottom line of the demo and of a paused game. */
+static void print_keys(void)
+{
+    char s[GRID + 1];
+    if (!demo_mode && !paused) return;
+    snprintf(s, sizeof s, "%s  M:SOUND %s  V:SCREEN%s", demo_mode ? "DEMO  " : "PAUSED",
+             (demo_mode ? demo_muted : muted) ? "ON " : "OFF",
+             demo_mode ? "" : WEB ? "  Q:MENU" : "  Q:QUIT");
+    print_at(1, 23, s, false);
+}
+
 static void print_status(void)
 {
     char s[48];
@@ -565,14 +634,19 @@ static void print_status(void)
     print_at(0, 22, s, false);
     snprintf(s, sizeof s, "LEVEL:  %d", level_shown);
     print_at(20, 22, s, false);
+    print_keys();
 }
 
 /* ------------------------------------------------------------------ */
-/* Saved file: the high score, then the view (COLOR + CRT)             */
+/* Saved file: the high score, the view (COLOR + CRT), mutes    */
+
+/* Mutes: 1 for the demo, 2 for the game. */
+static int get_mutes(void) { return demo_muted + 2 * muted; }
+static void set_mutes(int m) { demo_muted = m & 1; muted = m >> 1 & 1; }
 
 #if WEB
-EM_JS(void, web_save, (unsigned score, int view), {
-    try { localStorage.setItem('snakebyte', score + ' ' + view); } catch (e) {}
+EM_JS(void, web_save, (unsigned score, int view, int mutes), {
+    try { localStorage.setItem('snakebyte', score + ' ' + view + ' ' + mutes); } catch (e) {}
 });
 EM_JS(int, web_load, (int field), {
     try { return parseInt((localStorage.getItem('snakebyte') || '0 0').split(' ')[field]) || 0; }
@@ -583,9 +657,10 @@ static void load_settings(void)
 {
     high_score = (unsigned)web_load(0);
     view = web_load(1) & (COLOR | CRT);
+    set_mutes(web_load(2));
 }
 
-static void save_settings(void) { web_save(high_score, view); }
+static void save_settings(void) { web_save(high_score, view, get_mutes()); }
 
 static void web_key(int sym)
 {
@@ -607,6 +682,13 @@ EMSCRIPTEN_KEEPALIVE void web_tap(double x, int second)
     else web_key(x < 0.5 ? SDLK_LEFT : SDLK_RIGHT);
 }
 
+/* Full screen came or went. */
+EMSCRIPTEN_KEEPALIVE void web_redraw(void)
+{
+    dirty = true;
+    EM_ASM({ if (Module.wake) Module.wake(); });
+}
+
 /* The tab was hidden: browsers slow the game down then, so pause it. */
 EMSCRIPTEN_KEEPALIVE void web_hidden(void)
 {
@@ -623,9 +705,10 @@ static void load_settings(void)
     SDL_free(dir);
     FILE *f = fopen(high_score_path, "r");
     if (!f) return;
-    int v = 0;
-    if (fscanf(f, "%u %d", &high_score, &v) < 1) high_score = 0;
+    int v = 0, m = 0;
+    if (fscanf(f, "%u %d %d", &high_score, &v, &m) < 1) high_score = 0;
     view = v & (COLOR | CRT);
+    set_mutes(m);
     fclose(f);
 }
 
@@ -633,7 +716,7 @@ static void save_settings(void)
 {
     FILE *f = high_score_path[0] ? fopen(high_score_path, "w") : NULL;
     if (!f) return;
-    fprintf(f, "%u\n%d\n", high_score, view);
+    fprintf(f, "%u\n%d\n%d\n", high_score, view, get_mutes());
     fclose(f);
 }
 #endif
@@ -886,10 +969,10 @@ static void press_play_key(const Key *k)
         return;
     }
     switch (k->sym) {
-    case SDLK_i: case SDLK_w: to = UP; break;
-    case SDLK_j: case SDLK_a: to = LEFT; break;
-    case SDLK_k: case SDLK_d: to = RIGHT; break;
-    case SDLK_m: case SDLK_s: to = DOWN; break;
+    case SDLK_w: to = UP; break;
+    case SDLK_a: to = LEFT; break;
+    case SDLK_d: to = RIGHT; break;
+    case SDLK_s: to = DOWN; break;
     case SDLK_UP: to = classic_arrows ? 0 : UP; break;
     case SDLK_DOWN: to = classic_arrows ? 0 : DOWN; break;
     case SDLK_LEFT: to = classic_arrows ? wrap_dir(from + 1) : LEFT; break;
@@ -897,9 +980,10 @@ static void press_play_key(const Key *k)
     case SDLK_PAUSE:                            /* only pauses, never resumes */
     case SDLK_ESCAPE: {
         Key any;
-        print_at(1, 23, WEB ? "PAUSED                 V:SCREEN  Q:MENU"
-                            : "PAUSED                 V:SCREEN  Q:QUIT", false);
+        paused = true;
+        print_keys();
         do get_key(INFINITY, &any); while (any.sym == SDLK_PAUSE);
+        paused = false;
         if (any.sym == SDLK_q) quit_game();
         clear_row(23);
         return;

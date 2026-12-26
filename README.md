@@ -55,26 +55,27 @@ A C port for Linux, in green monochrome or color. Needs a C compiler and SDL2.
 |---|---|
 | 0-4 | Start with that many plums |
 | Left, Right | Turn left or right, relative to the snake |
-| IJKM or WASD | Steer up, left, right, down (IJKM) or up, left, down, right (WASD) |
+| WASD | Steer up, left, down, right |
 | C (menu) | Switch the arrows to up/down/left/right and back |
 | Ctrl-C (menu) | Cheat mode: no snakes are lost |
 | V | Change the screen at any time: green, green CRT, color, color CRT; the choice is saved |
+| M or Ctrl-S | Sound off/on, separately for the demo and the game; the choice is saved |
 | Esc | Pause; then Q quits, any other key continues |
 | Q (menu) | Quit |
 | Space, N, Q (after a crash) | Try again, next level, menu |
 | Ctrl-R | Restart |
-| Ctrl-S | Sound on/off |
 | F11 | Full screen (the default) or window |
 | Ctrl-Q | Quit at any time |
 
-The CRT screens add scanlines, soft dots and a glow; the other two are exact
-pixels. The picture is scaled by whole numbers only, close to the shape it had on an
-Apple II monitor (about 5:4), so a small window may show wide black borders.
+The CRT screens add scanlines, soft dots and a glow. The picture has the shape it had
+on an Apple II monitor (5:4). In a window it is as large as fits. In full screen it is
+scaled by whole numbers only, so every pixel is exact.
 
 Rules, graphics, speed and sound follow the 6502 code, down to the timing of the
 speaker clicks. Differences: auto-repeat and useless key presses are ignored
-instead of queued, any key skips the title picture, Ctrl-S works, and the lo-res display, joyport
-and key configuration screen are left out. The high score and the V setting are kept in
+instead of queued, any key skips the title picture, WASD steers
+instead of IJKM, M mutes, the demo shows its keys, and the lo-res display, joyport
+and key configuration screen are left out. The high score and the V and M settings are kept in
 `~/.local/share/snakebyte/`.
 
 ## Browser version
@@ -83,7 +84,8 @@ The same C code, compiled to WebAssembly. Needs Emscripten.
 
     make web        # writes to build/web/
 
-The page holds nothing but the game, in exact pixels. Serve `build/web/` with any
+The page holds nothing but the game. It fills the window; full screen (F11) has exact
+pixels. Serve `build/web/` with any
 web server, or put it on Cloudflare Workers (settings in `web/wrangler.jsonc`):
 
     npx wrangler login
