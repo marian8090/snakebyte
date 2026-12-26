@@ -45,7 +45,7 @@ High scores are saved to the disk image.
 
 ## Native version
 
-A C port for Linux in green monochrome. Needs a C compiler and SDL2.
+A C port for Linux, in green monochrome or color. Needs a C compiler and SDL2.
 
     make native
     ./build/snakebyte
@@ -57,6 +57,7 @@ A C port for Linux in green monochrome. Needs a C compiler and SDL2.
 | IJKM or WASD | Steer up, left, right, down (IJKM) or up, left, down, right (WASD) |
 | C (menu) | Switch the arrows to up/down/left/right and back |
 | Ctrl-C (menu) | Cheat mode: no snakes are lost |
+| V | Switch between green and color at any time; the choice is saved |
 | Esc | Pause; then Q quits, any other key continues |
 | Q (menu) | Quit |
 | Space, N, Q (after a crash) | Try again, next level, menu |
@@ -71,7 +72,7 @@ Apple II monitor (about 5:4), so a small window may show wide black borders.
 Rules, graphics, speed and sound follow the 6502 code, down to the timing of the
 speaker clicks. Differences: auto-repeat and useless key presses are ignored
 instead of queued, any key skips the title picture, Ctrl-S works, and the lo-res display, joyport
-and key configuration screen are left out. The high score is kept in
+and key configuration screen are left out. The high score and the V setting are kept in
 `~/.local/share/snakebyte/`.
 
 ## Memory map

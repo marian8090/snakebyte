@@ -45,7 +45,7 @@ typedef struct { int x, y, dx, dy; } Plum;
 static uint8_t grid[GRID][GRID];            /* lo-res colors, [y][x] */
 static uint8_t screen[LINES][GRID];         /* hi-res bytes, [line][column] */
 static uint8_t title[LINES][GRID];
-static bool show_title, dirty = true;
+static bool show_title, dirty = true, color_mode;
 
 static int head_x, head_y, head_dir, tail_x, tail_y;
 static int grow_count, timer_left, time_limit, level_time, speed;
@@ -177,22 +177,40 @@ static SDL_Rect picture_rect(int w, int h)
     return r;
 }
 
+/* Color of hi-res dot pair x (0-279) on a color monitor: two neighbors make
+ * white; a single one gets its color from its column and from bit 7 of its
+ * byte, and also fills a one-pixel gap to the next. */
+static uint32_t artifact_color(const uint8_t *row, int x)
+{
+    static const uint32_t colors[2][2] = {{0xFFBB36FF, 0xFF43C800},     /* violet, green */
+                                          {0xFF07A8E0, 0xFFF9561D}};    /* blue, orange */
+    #define LIT(i) ((i) >= 0 && (i) < GRID * 7 && (row[(i) / 7] >> (i) % 7 & 1))
+    bool left = LIT(x - 1), right = LIT(x + 1);
+    if (LIT(x)) return left || right ? 0xFFFFFFFF : colors[row[x / 7] >> 7][x & 1];
+    return left && right ? colors[row[x / 7] >> 7][~x & 1] : 0;
+    #undef LIT
+}
+
 static void present(void)
 {
     static uint32_t rgb[LINES][DOTS];
-    const uint32_t on = 0xFF33FF33, off = 0xFF000000;
+    const uint32_t green = 0xFF33FF33, white = 0xFFFFFFFF, off = 0xFF000000;
     dirty = false;
     if (!renderer) return;
     for (int y = 0; y < LINES; y++) {
         const uint8_t *row = show_title ? title[y] : screen[y];
         for (int x = 0; x < DOTS; x++) rgb[y][x] = off;
         for (int c = 0; c < GRID; c++)
-            for (int b = 0; b < 7; b++)
-                if (row[c] >> b & 1) {
+            for (int b = 0; b < 7; b++) {
+                uint32_t on = row[c] >> b & 1 ? green : 0;
+                if (color_mode && !show_title && y >= GRID * 4) on = on ? white : 0;    /* text */
+                else if (color_mode) on = artifact_color(row, c * 7 + b);
+                if (on) {
                     int x = c * 14 + b * 2 + (row[c] >> 7);
                     rgb[y][x] = on;
                     if (x + 1 < DOTS) rgb[y][x + 1] = on;
                 }
+            }
     }
     int w, h;
     SDL_GetRendererOutputSize(renderer, &w, &h);
@@ -212,6 +230,7 @@ static double now_ms(void)
 typedef struct { SDL_Keycode sym; SDL_Scancode code; bool ctrl; } Key;
 
 static void update_high_score(void);
+static void save_settings(void);
 
 static void quit_game(void)
 {
@@ -245,6 +264,12 @@ static bool get_key(double deadline, Key *k)
         if (k->code >= SDL_SCANCODE_LCTRL && k->code <= SDL_SCANCODE_RGUI) continue;
         if (k->ctrl && k->sym == SDLK_q) quit_game();
         if (k->ctrl && k->sym == SDLK_s) { muted = !muted; continue; }
+        if (k->sym == SDLK_v && !k->ctrl) {
+            color_mode = !color_mode;
+            dirty = true;
+            save_settings();
+            continue;
+        }
         if (k->sym == SDLK_F11) {
             bool full = SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP;
             SDL_SetWindowFullscreen(window, full ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
@@ -329,11 +354,11 @@ static void print_status(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* High score file                                                     */
+/* Saved file: the high score, then 1 for color or 0 for green         */
 
 static char high_score_path[1024];
 
-static void load_high_score(void)
+static void load_settings(void)
 {
     char *dir = SDL_GetPrefPath(NULL, "snakebyte");
     if (!dir) return;
@@ -341,7 +366,17 @@ static void load_high_score(void)
     SDL_free(dir);
     FILE *f = fopen(high_score_path, "r");
     if (!f) return;
-    if (fscanf(f, "%u", &high_score) != 1) high_score = 0;
+    int color = 0;
+    if (fscanf(f, "%u %d", &high_score, &color) < 1) high_score = 0;
+    color_mode = color == 1;
+    fclose(f);
+}
+
+static void save_settings(void)
+{
+    FILE *f = high_score_path[0] ? fopen(high_score_path, "w") : NULL;
+    if (!f) return;
+    fprintf(f, "%u\n%d\n", high_score, color_mode);
     fclose(f);
 }
 
@@ -349,10 +384,7 @@ static void update_high_score(void)
 {
     if (score <= high_score) return;
     high_score = score;
-    FILE *f = high_score_path[0] ? fopen(high_score_path, "w") : NULL;
-    if (!f) return;
-    fprintf(f, "%u\n", high_score);
-    fclose(f);
+    save_settings();
 }
 
 /* ------------------------------------------------------------------ */
@@ -807,6 +839,7 @@ static void title_menu(void)
     if (!demo_shown) { demo_shown = true; return; }
 prompt:
     clear_row(23);
+    print_at(0, 23, "V: COLOR", false);
     print_at(10, 23, "HOW MANY PLUMS (0-4)?", false);
     print_at(33, 23, "Q: QUIT", false);
     while (get_key(now_ms() + 8000, &k)) {
@@ -955,7 +988,7 @@ int main(int argc, char **argv)
     else fprintf(stderr, "snakebyte: no sound: %s\n", SDL_GetError());
 
     unpack_title();
-    load_high_score();
+    load_settings();
     rnd = (int)(time(NULL) % (time_t)(sizeof random_table - 1));
     play_forever();
 }
