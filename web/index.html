@@ -6,7 +6,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
 html,body{margin:0;height:100%;background:#000;overflow:hidden}
-canvas{position:fixed;inset:0;width:100%;height:100%;outline:none;touch-action:none;image-rendering:pixelated}
+html{touch-action:none}
+canvas{position:fixed;outline:none;image-rendering:pixelated}
 </style>
 </head>
 <body>
@@ -15,6 +16,16 @@ canvas{position:fixed;inset:0;width:100%;height:100%;outline:none;touch-action:n
 <script>
 const canvas = document.getElementById('canvas');
 let game;
+// No depth buffer: nothing uses it.
+const getContext = canvas.getContext;
+canvas.getContext = (type, options) => getContext.call(canvas, type, {...options, depth: false});
+// This listener comes before the game's own, which then reads the new canvas size.
+const fit = () => {
+  if (!game) return;
+  game._web_fit(Math.round(innerWidth * devicePixelRatio), Math.round(innerHeight * devicePixelRatio));
+  setTimeout(() => game._web_redraw());
+};
+addEventListener('resize', fit);
 SnakeByte({canvas, onRuntimeInitialized() { game = this; canvas.focus(); }});
 // Browsers allow sound only after a key press or a tap.
 const sound = () => {
@@ -25,13 +36,13 @@ const sound = () => {
 addEventListener('keydown', sound);
 addEventListener('pointerdown', sound);
 addEventListener('pointerup', sound);
-canvas.addEventListener('pointerdown', e => {
+addEventListener('pointerdown', e => {
   canvas.focus();
   if (game && e.pointerType === 'touch') game._web_tap(e.clientX / innerWidth, !e.isPrimary);
 });
 // Leave F11 to the browser; the game would swallow it. Full screen has exact pixels.
 addEventListener('keydown', e => { if (e.key === 'F11') e.stopImmediatePropagation(); }, true);
-matchMedia('(display-mode: fullscreen)').addEventListener('change', () => { if (game) game._web_redraw(); });
+matchMedia('(display-mode: fullscreen)').addEventListener('change', () => dispatchEvent(new Event('resize')));
 document.addEventListener('visibilitychange', () => { if (document.hidden && game) game._web_hidden(); });
 </script>
 </body>

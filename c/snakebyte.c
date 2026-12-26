@@ -252,6 +252,24 @@ static SDL_Rect picture_rect(int w, int h, bool whole)
     return r;
 }
 
+#if WEB
+EM_JS(void, web_place, (int x, int y, int w, int h), {
+    const s = Module.canvas.style, d = devicePixelRatio;
+    s.left = x / d + 'px';
+    s.top = y / d + 'px';
+    s.width = w / d + 'px';
+    s.height = h / d + 'px';
+});
+
+/* Make the canvas just as large as the picture in a page of w x h pixels: the
+ * browser has to process every pixel of it. */
+EMSCRIPTEN_KEEPALIVE void web_fit(int w, int h)
+{
+    SDL_Rect r = picture_rect(w, h, full_screen());
+    web_place(r.x, r.y, SDL_max(r.w, 1), SDL_max(r.h, 1));
+}
+#endif
+
 /* Color of hi-res dot pair x (0-279) on a color monitor: two neighbors make
  * white; a single one gets its color from its column and from bit 7 of its
  * byte, and also fills a one-pixel gap to the next. */
@@ -267,9 +285,9 @@ static uint32_t artifact_color(const uint8_t *row, int x)
 }
 
 /* A move changes only a few lines, so only those are drawn again: the picture as
- * dots, and which of its lines the two textures made from it do not have yet. */
+ * dots, and which of its lines the textures made from it do not have yet. */
 static uint32_t rgb[LINES][DOTS];
-static bool redraw_all = true, pixels_old[LINES], beam_old[LINES];
+static bool redraw_all = true, pixels_old[LINES], exact_old[LINES], beam_old[LINES];
 
 static void draw_dots(void)
 {
@@ -285,7 +303,7 @@ static void draw_dots(void)
         bool text = !show_title && y >= GRID * 4;
         if (!redraw_all && !memcmp(drawn[y], row, GRID)) continue;
         memcpy(drawn[y], row, GRID);
-        pixels_old[y] = beam_old[y] = true;
+        pixels_old[y] = exact_old[y] = beam_old[y] = true;
         for (int x = 0; x < DOTS; x++) rgb[y][x] = off;
         for (int c = 0; c < GRID; c++)
             for (int b = 0; b < 7; b++) {
@@ -451,11 +469,19 @@ static bool draw_smooth(const SDL_Rect *r)
         exact = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, w, h);
         if (!exact) return false;
         SDL_SetTextureScaleMode(exact, SDL_ScaleModeLinear);
+        memset(exact_old, true, sizeof exact_old);
         old_w = w;
         old_h = h;
     }
     if (SDL_SetRenderTarget(renderer, exact) < 0) return false;
-    SDL_RenderCopy(renderer, pixels, NULL, NULL);
+    for (int y = 0; y < LINES; y++) {
+        if (!exact_old[y]) continue;
+        SDL_Rect from = {0, y, DOTS, 0};
+        while (y < LINES && exact_old[y]) exact_old[y++] = false;
+        from.h = y - from.y;
+        SDL_Rect to = {0, from.y * (h / LINES), w, from.h * (h / LINES)};
+        SDL_RenderCopy(renderer, pixels, &from, &to);
+    }
     SDL_SetRenderTarget(renderer, NULL);
     SDL_RenderCopy(renderer, exact, NULL, r);
     return true;
@@ -548,8 +574,8 @@ static bool get_key(double deadline, Key *k)
             continue;
         }
         if (e.type == SDL_QUIT) quit_game();
-        if (e.type == SDL_WINDOWEVENT || e.type == SDL_RENDER_TARGETS_RESET) dirty = true;
-        if (e.type == SDL_RENDER_DEVICE_RESET) redraw_all = dirty = true;
+        if (e.type == SDL_WINDOWEVENT) dirty = true;
+        if (e.type == SDL_RENDER_DEVICE_RESET || e.type == SDL_RENDER_TARGETS_RESET) redraw_all = dirty = true;
         if (e.type != SDL_KEYDOWN || e.key.repeat) continue;
         k->sym = e.key.keysym.sym;
         k->code = e.key.keysym.scancode;
@@ -1356,6 +1382,8 @@ int main(int argc, char **argv)
     SDL_SetHint(SDL_HINT_APP_NAME, "Snake Byte");
 #if WEB
     SDL_SetHint(SDL_HINT_EMSCRIPTEN_ASYNCIFY, "0");     /* web_sleep() does all waiting */
+    web_fit(EM_ASM_INT({ return Math.round(innerWidth * devicePixelRatio); }),
+            EM_ASM_INT({ return Math.round(innerHeight * devicePixelRatio); }));
 #endif
     if (SDL_Init(SDL_INIT_VIDEO) < 0) fail("cannot start SDL");
     atexit(SDL_Quit);

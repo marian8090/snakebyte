@@ -46,6 +46,8 @@ static files only.
   Idealized" mode.
 - Only lines that changed are drawn again. Whatever changes the look of a line other
   than its bytes in `screen` or `title` must set `redraw_all`.
+- In the browser the canvas is only as large as the picture (`web_fit()`), so the
+  browser has fewer pixels to handle.
 - M mutes, separately for the demo and the game, so it cannot steer: WASD
   replaces the original's IJKM for four directions. The demo's key
   line in row 23 is not in the original, so leave that row out of comparisons.
@@ -81,5 +83,9 @@ To do that again:
   game then ignores the key.
 - SDL turns SIGTERM into a quit event, so use `timeout -s KILL`, or a hung test
   looks like a clean exit.
+- Headless Chromium does not show how late a picture reaches the screen. Trace a real
+  window (`Graphics.Pipeline.DrawAndSwap`), on an idle computer. On the
+  development machine a window was updated only every 50 ms or a multiple of it,
+  full screen every 17 ms. An animated wallpaper is the suspected cause.
 - Headless Chromium slows hidden tabs to one timer a second. Start it with
   `--disable-background-timer-throttling --disable-renderer-backgrounding`.
