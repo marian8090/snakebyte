@@ -13,6 +13,13 @@ build/%:
 	$(CA65) -l $@.lst -o $@.o $<
 	$(LD65) -C src/flat.cfg -o $@ $@.o
 
+# Native version in C. Needs a C compiler and SDL2.
+native: build/snakebyte
+
+build/snakebyte: c/snakebyte.c c/data.h
+	@mkdir -p build
+	$(CC) -std=c11 -O2 -Wall -Wextra -o $@ $< $$(pkg-config --cflags --libs sdl2) -lm
+
 # Compare the rebuilt files with the ones from the 2018 disk image.
 verify: all
 	cmp build/SNAKEBYTE original/SNAKEBYTE
@@ -23,4 +30,4 @@ verify: all
 clean:
 	rm -rf build
 
-.PHONY: all verify clean
+.PHONY: all native verify clean

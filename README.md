@@ -19,6 +19,7 @@ Disk image: https://brutaldeluxe.fr/projects/snakebyte/
 | `src/levels.s` | The 29 levels, as loaded from the `LEVELS` file |
 | `src/levels_builtin.inc` | Copy of the levels inside the game file |
 | `src/title.bin` | Hi-res title picture |
+| `c/` | Native version in C (`data.h` holds the tables from `src/`) |
 | `original/` | Files from the 2018 disk image (not in the repository) |
 
 ## Building
@@ -41,6 +42,32 @@ in an Apple II emulator such as AppleWin:
     sa2 -1 snakebyte.po
 
 High scores are saved to the disk image.
+
+## Native version
+
+A C port for Linux in green monochrome. Needs a C compiler and SDL2.
+
+    make native
+    ./build/snakebyte
+
+| Key | Action |
+|---|---|
+| 0-4 | Start with that many plums |
+| Arrows, WASD or IJKM | Steer |
+| C (menu) | Arrows steer up/down/left/right, or turn left/right as in the original |
+| Ctrl-C (menu) | Cheat mode: no snakes are lost |
+| Esc | Pause |
+| Space, N, Q (after a crash) | Try again, next level, menu |
+| Ctrl-R | Restart |
+| Ctrl-S | Sound on/off |
+| F11 | Full screen |
+| Ctrl-Q | Quit |
+
+Rules, graphics and speed follow the 6502 code. Differences: auto-repeat and
+useless key presses are ignored instead of queued, there is a normal pause after
+eating an apple, any key skips the title picture, and the lo-res display, joyport
+and key configuration screen are left out. The high score is kept in
+`~/.local/share/snakebyte/`.
 
 ## Memory map
 
@@ -68,5 +95,6 @@ High scores are saved to the disk image.
 
 - Ctrl-S toggles a mute flag, but both paths select the speaker, so it does
   nothing in this version.
-- Levels 4, 23 and 24 have walls in color 15, the apple color. From the
-  code, the snake should be able to eat them. Not tested in an emulator.
+- Levels 4, 23 and 24 have walls in color 15, the apple color, but the snake
+  cannot eat them: every wall is stored on the lo-res screen as color 5. Only
+  color 0 stays 0, which cuts a hole in a wall.

@@ -1,0 +1,852 @@
+/* Snake Byte - native C port of the 2018 Apple II version (src/snakebyte.s).
+ *
+ * Original game (c) 1982 Chuck Sommerville / Sirius Software
+ * ProDOS version 2018 Brutal Deluxe Software
+ *
+ * Game rules, graphics, sounds and speed follow the 6502 code. As there, the
+ * 40x40 lo-res grid is the real playfield and the hi-res picture is a copy of
+ * it. Keyboard handling is new: see press_play_key().
+ */
+#include <SDL.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "data.h"
+
+/* Hooks for test programs that include this file. */
+#ifndef TRACE_MOVE
+#define TRACE_MOVE()
+#endif
+#ifndef NO_WAIT
+#define NO_WAIT 0
+#endif
+
+enum { GRID = 40, LINES = 192, OUT_W = 560, OUT_H = 384, SHARP = 4 };
+enum { RIGHT = 1, UP, LEFT, DOWN };                 /* also body cell colors */
+enum { EMPTY = 0, PLUM = 3, WALL = 5, HEAD = 7, GATE = 13, APPLE = 15 };
+enum { HIT_EXIT = 0, HIT_APPLE = 15, HIT_TIMEOUT = 0xFE, HIT_QUIT = 0xFF };
+enum { SHAPE_APPLE = 1, SHAPE_SOLID = 0x15, SHAPE_PLUM = 0x1A };
+enum { GATE_L = 18, GATE_X = 20, GATE_R = 22, LAST = GRID - 1 };
+
+static const int dir_dx[5] = {0, 1, 0, -1, 0};
+static const int dir_dy[5] = {0, 0, -1, 0, 1};
+
+/* ------------------------------------------------------------------ */
+/* Game state                                                          */
+
+typedef struct { int x, y, dx, dy; } Plum;
+
+static uint8_t grid[GRID][GRID];            /* lo-res colors, [y][x] */
+static uint8_t screen[LINES][GRID];         /* hi-res bytes, [line][column] */
+static uint8_t title[LINES][GRID];
+static bool show_title, dirty = true;
+
+static int head_x, head_y, head_dir, tail_x, tail_y;
+static int grow_count, timer_left, time_limit, level_time, speed, turn_click;
+static bool belly_flag, demo_mode, demo_shown, cheat, muted, classic_arrows;
+static int num_plums, level_index, level_shown, rnd;
+static int apples_left, apples_shown, apples_eaten, apples_quota;
+static int snakes_left, snakes_at_start, apple_value;
+static unsigned score, high_score;
+static int demo_plums = 1, first_level = 1;
+static Plum plums[4];
+
+/* ------------------------------------------------------------------ */
+/* Sound: the Apple II speaker flips on each access. A voice is a list  */
+/* of waits, in CPU cycles, each followed by a flip.                    */
+
+#define CPU_HZ 1020484.0
+enum { RATE = 44100, VOICE_MAX = 4200 };
+
+typedef struct { int wait[VOICE_MAX]; int count, pos; double left; bool level; } Voice;
+static Voice clicks, effect, draft;
+static SDL_AudioDeviceID audio;
+
+static void audio_callback(void *user, Uint8 *stream, int bytes)
+{
+    static float last_in, last_out;
+    float *out = (float *)stream;
+    Voice *voices[2] = {&clicks, &effect};
+    (void)user;
+    for (int i = 0; i < bytes / (int)sizeof(float); i++) {
+        float in = 0;
+        for (int v = 0; v < 2; v++) {
+            Voice *s = voices[v];
+            double room = CPU_HZ / RATE, high = 0;
+            while (s->pos < s->count && s->left <= room) {
+                high += s->level ? s->left : 0;
+                room -= s->left;
+                s->level = !s->level;
+                if (++s->pos < s->count) s->left = s->wait[s->pos];
+            }
+            high += s->level ? room : 0;
+            if (s->pos < s->count) s->left -= room;
+            in += (float)(high / (CPU_HZ / RATE));
+        }
+        last_out = in - last_in + 0.995f * last_out;    /* remove DC */
+        last_in = in;
+        out[i] = muted ? 0 : 0.16f * last_out;
+    }
+}
+
+static void add_wait(int cycles)
+{
+    if (draft.count < VOICE_MAX) draft.wait[draft.count++] = cycles;
+}
+
+/* Play the drafted sound; returns its length in ms. */
+static double play(Voice *v)
+{
+    double total = 0;
+    for (int i = 0; i < draft.count; i++) total += draft.wait[i];
+    if (audio) {
+        SDL_LockAudioDevice(audio);
+        memcpy(v->wait, draft.wait, sizeof(int) * (size_t)draft.count);
+        v->count = draft.count;
+        v->pos = 0;
+        v->left = draft.count ? draft.wait[0] : 0;
+        SDL_UnlockAudioDevice(audio);
+    }
+    draft.count = 0;
+    return total * 1000 / CPU_HZ;
+}
+
+/* ------------------------------------------------------------------ */
+/* Window                                                              */
+
+static SDL_Window *window;
+static SDL_Renderer *renderer;
+static SDL_Texture *pixels, *sharp;
+
+static void present(void)
+{
+    static uint32_t rgb[OUT_H][OUT_W];
+    const uint32_t on = 0xFF33FF33, off = 0xFF000000;
+    dirty = false;
+    if (!renderer) return;
+    for (int y = 0; y < LINES; y++) {
+        const uint8_t *row = show_title ? title[y] : screen[y];
+        uint32_t *out = rgb[y * 2];
+        for (int x = 0; x < OUT_W; x++) out[x] = off;
+        for (int c = 0; c < GRID; c++)
+            for (int b = 0; b < 7; b++)
+                if (row[c] >> b & 1) {
+                    int x = c * 14 + b * 2 + (row[c] >> 7);
+                    out[x] = on;
+                    if (x + 1 < OUT_W) out[x + 1] = on;
+                }
+        memcpy(rgb[y * 2 + 1], out, sizeof rgb[0]);
+    }
+    SDL_UpdateTexture(pixels, NULL, rgb, sizeof rgb[0]);
+    /* Enlarge by a whole number first, so that pixels stay crisp and even. */
+    SDL_SetRenderTarget(renderer, sharp);
+    SDL_RenderCopy(renderer, pixels, NULL, NULL);
+    SDL_SetRenderTarget(renderer, NULL);
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+    SDL_RenderClear(renderer);
+    int w, h;
+    SDL_GetRendererOutputSize(renderer, &w, &h);
+    double scale = fmin((double)w / OUT_W, (double)h / OUT_H);
+    SDL_Rect r = {0, 0, (int)(OUT_W * scale), (int)(OUT_H * scale)};
+    r.x = (w - r.w) / 2;
+    r.y = (h - r.h) / 2;
+    SDL_RenderCopy(renderer, sharp, NULL, &r);
+    SDL_RenderPresent(renderer);
+}
+
+static double now_ms(void)
+{
+    return (double)SDL_GetPerformanceCounter() * 1000 / (double)SDL_GetPerformanceFrequency();
+}
+
+typedef struct { SDL_Keycode sym; SDL_Scancode code; bool ctrl; } Key;
+
+/* Wait for a new key press until `deadline`. False if there was none.
+ * Auto-repeat is ignored. Keys that work everywhere are handled here. */
+static bool get_key(double deadline, Key *k)
+{
+    if (NO_WAIT) return false;
+    for (;;) {
+        SDL_Event e;
+        if (dirty) present();
+        double left = deadline - now_ms();
+        int got = isinf(deadline) ? SDL_WaitEvent(&e)
+                : left >= 1 ? SDL_WaitEventTimeout(&e, (int)left) : SDL_PollEvent(&e);
+        if (!got) {
+            left = deadline - now_ms();
+            if (left <= 0) return false;
+            if (left < 1) SDL_Delay(1);
+            continue;
+        }
+        if (e.type == SDL_QUIT) exit(0);
+        if (e.type == SDL_WINDOWEVENT || e.type == SDL_RENDER_TARGETS_RESET) dirty = true;
+        if (e.type != SDL_KEYDOWN || e.key.repeat) continue;
+        k->sym = e.key.keysym.sym;
+        k->code = e.key.keysym.scancode;
+        k->ctrl = e.key.keysym.mod & KMOD_CTRL;
+        if (k->code >= SDL_SCANCODE_LCTRL && k->code <= SDL_SCANCODE_RGUI) continue;
+        if (k->ctrl && k->sym == SDLK_q) exit(0);
+        if (k->ctrl && k->sym == SDLK_s) { muted = !muted; continue; }
+        if (k->sym == SDLK_F11) {
+            bool full = SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP;
+            SDL_SetWindowFullscreen(window, full ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+            continue;
+        }
+        return true;
+    }
+}
+
+/* Wait, dropping any keys. */
+static void pause_ms(double ms)
+{
+    Key k;
+    double end = now_ms() + ms;
+    while (get_key(end, &k)) {}
+}
+
+/* ------------------------------------------------------------------ */
+/* Drawing                                                             */
+
+static int scrn(int x, int y)
+{
+    return x >= 0 && x < GRID && y >= 0 && y < GRID ? grid[y][x] : WALL;
+}
+
+static void draw_cell(int shape, int color, int x, int y)
+{
+    for (int i = 0; i < 4; i++)
+        screen[y * 4 + i][x] = shapes[shape * 4 + i]
+                             & color_patterns[color * 8 + (i & 1) * 4 + (x & 3)];
+    dirty = true;
+}
+
+static void draw_hline(int shape, int color, int x1, int x2, int y)
+{
+    for (int x = x1; x <= x2; x++) draw_cell(shape, color, x, y);
+}
+
+static void draw_vline(int shape, int color, int y1, int y2, int x)
+{
+    for (int y = y1; y <= y2; y++) draw_cell(shape, color, x, y);
+}
+
+/* The lump in the snake after it swallowed an apple. */
+static void overlay_apple(int x, int y)
+{
+    for (int i = 0; i < 4; i++)
+        screen[y * 4 + i][x] |= shapes[SHAPE_APPLE * 4 + i]
+                              & (color_patterns[3 * 8 + (x & 3)] ^ 0x7F);
+}
+
+static void print_at(int col, int row, const char *s, bool inverse)
+{
+    for (; *s && col < GRID; s++, col++)
+        for (int i = 0; i < 8; i++)
+            screen[row * 8 + i][col] = font[(*s - ' ') * 8 + i] ^ (inverse ? 0x7F : 0);
+    dirty = true;
+}
+
+static void clear_row(int row)
+{
+    memset(screen[row * 8], 0, 8 * GRID);
+    dirty = true;
+}
+
+static void print_status(void)
+{
+    char s[48];
+    for (int row = 20; row < 24; row++) clear_row(row);
+    snprintf(s, sizeof s, "SCORE:  %u", score);
+    print_at(0, 20, s, false);
+    snprintf(s, sizeof s, "HI SCORE:  %u", high_score);
+    print_at(20, 20, s, false);
+    snprintf(s, sizeof s, "APPLES LEFT:  %d", apples_left);
+    print_at(0, 21, s, false);
+    snprintf(s, sizeof s, "VALUE:  %d", apple_value);
+    print_at(20, 21, s, false);
+    snprintf(s, sizeof s, "SNAKES LEFT:  %d", snakes_left);
+    print_at(0, 22, s, false);
+    snprintf(s, sizeof s, "LEVEL:  %d", level_shown);
+    print_at(20, 22, s, false);
+}
+
+/* ------------------------------------------------------------------ */
+/* High score file                                                     */
+
+static char high_score_path[1024];
+
+static void load_high_score(void)
+{
+    char *dir = SDL_GetPrefPath(NULL, "snakebyte");
+    if (!dir) return;
+    snprintf(high_score_path, sizeof high_score_path, "%shighscore", dir);
+    SDL_free(dir);
+    FILE *f = fopen(high_score_path, "r");
+    if (!f) return;
+    if (fscanf(f, "%u", &high_score) != 1) high_score = 0;
+    fclose(f);
+}
+
+static void update_high_score(void)
+{
+    if (score <= high_score) return;
+    high_score = score;
+    FILE *f = high_score_path[0] ? fopen(high_score_path, "w") : NULL;
+    if (!f) return;
+    fprintf(f, "%u\n", high_score);
+    fclose(f);
+}
+
+/* ------------------------------------------------------------------ */
+/* Sounds                                                              */
+
+static double buzz(void)
+{
+    for (int i = 0; i < 32; i++)
+        for (int x = 128; x > 0; x--) add_wait(5 * x + 16);
+    return play(&effect);
+}
+
+static double extra_snake_sound(void)
+{
+    for (int x = 256; x > 0; x--) add_wait(5 * x + 16);
+    for (int x = 1; x <= 256; x++) add_wait(5 * x + 16);
+    return play(&effect);
+}
+
+static double crash_sound(void)                 /* noise */
+{
+    for (int i = 0; i < 255; i++) add_wait(5 * (1 + SDL_GetPerformanceCounter() * 7919 % 251) + 19);
+    return play(&effect);
+}
+
+static void swallow_sound(void)
+{
+    for (int pitch = 1; pitch < 128; pitch += 2) add_wait(pitch * 36 + 30);
+    play(&effect);
+}
+
+/* The tick of one move, longer after a turn or while growing. */
+static void move_sound(void)
+{
+    int n = turn_click < speed ? turn_click : speed;
+    turn_click -= n;
+    add_wait(1);
+    while (n--) add_wait(763);
+    play(&clicks);
+}
+
+/* ------------------------------------------------------------------ */
+/* Levels, apples and plums                                            */
+
+static int random_cell(void)
+{
+    if (random_table[++rnd] == 0xFF) rnd = 0;
+    return random_table[rnd];
+}
+
+static void place_apple(void)
+{
+    int x, y;
+    do {
+        x = random_cell();
+        y = random_cell();
+    } while (grid[y][x] != EMPTY);
+    grid[y][x] = APPLE;
+    draw_cell(SHAPE_APPLE, 9, x, y);
+    apples_shown++;
+}
+
+/* Any wall color blocks the snake; color 0 cuts a hole. */
+static void wall(int color, int x1, int y1, int x2, int y2)
+{
+    for (int y = y1; y <= y2; y++)
+        for (int x = x1; x <= x2; x++) {
+            grid[y][x] = color ? WALL : EMPTY;
+            draw_cell(SHAPE_SOLID, color, x, y);
+        }
+}
+
+static void draw_level(void)
+{
+    static const int corner[4][2] = {{1, 1}, {38, 1}, {1, 38}, {38, 38}};
+    memset(screen, 0, sizeof screen);
+    memset(grid, EMPTY, sizeof grid);
+    for (int i = 0; i < num_plums; i++) grid[corner[i][1]][corner[i][0]] = WALL;
+    wall(GATE, 0, 0, LAST, 0);
+    wall(GATE, 0, LAST, LAST, LAST);
+    wall(GATE, 0, 0, 0, LAST);
+    wall(GATE, LAST, 0, LAST, LAST);
+    draw_hline(SHAPE_SOLID, 3, GATE_L, GATE_R, LAST);
+
+    const uint8_t *p;
+restart:
+    p = levels;
+    for (int i = 1; i < level_index; i++)
+        while (*p++ != '*') {}
+    for (;;) {
+        switch (*p++) {
+        case 'E': level_index = 1; goto restart;
+        case 'H': wall(p[0], p[1], p[3], p[2], p[3]); p += 4; break;
+        case 'V': wall(p[0], p[3], p[1], p[3], p[2]); p += 4; break;
+        case 'P': wall(p[0], p[1], p[2], p[1], p[2]); p += 3; break;
+        case 'T': level_time = *p++; break;
+        case 'A':                               /* BCD, low byte first */
+            apples_quota = (p[1] >> 4) * 1000 + (p[1] & 15) * 100 + (p[0] >> 4) * 10 + (p[0] & 15);
+            p += 2;
+            break;
+        case '*': return;
+        }
+    }
+}
+
+static void move_plum(Plum *p)
+{
+    int nx = p->x + p->dx, ny = p->y + p->dy;
+    if (scrn(nx, ny) != EMPTY) {
+        bool side = scrn(nx, p->y) != EMPTY, ahead = scrn(p->x, ny) != EMPTY;
+        if (!side && !ahead) side = ahead = true;       /* hit a corner */
+        if (side) { nx = p->x; p->dx = -p->dx; }
+        if (ahead) { ny = p->y; p->dy = -p->dy; }
+    }
+    draw_cell(0, 0, p->x, p->y);
+    grid[p->y][p->x] = EMPTY;
+    if (ny == 0) return;                                /* left by the gate */
+    p->x = nx;
+    p->y = ny;
+    draw_cell(SHAPE_PLUM, PLUM, nx, ny);
+    grid[ny][nx] = PLUM;
+}
+
+/* ------------------------------------------------------------------ */
+/* Demo player                                                         */
+
+static int apple_x, apple_y;
+
+static void demo_find_apple(void)
+{
+    for (int x = head_x; x > 0; x--)
+        for (int y = 1; y < LAST; y++)
+            if (grid[y][x] == APPLE) { apple_x = x; apple_y = y; return; }
+    for (int x = head_x; x < LAST; x++)
+        for (int y = 1; y < LAST; y++)
+            if (grid[y][x] == APPLE) { apple_x = x; apple_y = y; return; }
+    apple_x = GATE_X;                                   /* none: go to the exit */
+    apple_y = 0;
+}
+
+static bool demo_can_go(int dir)
+{
+    int x = head_x + dir_dx[dir], y = head_y + dir_dy[dir];
+    int there = scrn(x, y);
+    if (there != EMPTY && there != APPLE) return false;
+    if (y == 0) return true;
+    for (int d = 1; d <= 4; d++)                        /* not a dead end? */
+        if (scrn(x + dir_dx[d], y + dir_dy[d]) == EMPTY) return true;
+    return false;
+}
+
+static int demo_steer(void)
+{
+    int side = apple_x >= head_x ? RIGHT : LEFT;
+    int order[6], n = 0;
+    if (apple_y != head_y) order[n++] = apple_y > head_y ? DOWN : UP;
+    order[n++] = side;
+    order[n++] = side == RIGHT ? LEFT : RIGHT;
+    if (apple_y >= head_y) order[n++] = DOWN;
+    order[n++] = UP;
+    order[n++] = DOWN;
+    for (int i = 0; i < n; i++)
+        if (demo_can_go(order[i])) return order[i];
+    return head_dir;
+}
+
+/* ------------------------------------------------------------------ */
+/* Steering                                                            */
+
+enum { TURNS = 3 };
+static int turns[TURNS], num_turns;     /* directions still to take */
+static bool quit_round;
+
+static int wrap_dir(int d) { return ((d - 1) & 3) + 1; }
+
+/* The Apple II game queued up to 16 keys and used one per move, so repeated
+ * or useless keys delayed the next real turn (and unknown keys stopped the
+ * snake for a move). Here only presses that change the direction are queued. */
+static void press_play_key(const Key *k)
+{
+    int from = num_turns ? turns[num_turns - 1] : head_dir;
+    int to = 0;
+
+    if (demo_mode) { quit_round = true; return; }
+    if (k->ctrl) {
+        if (k->sym == SDLK_r) quit_round = true;
+        return;
+    }
+    switch (k->sym) {
+    case SDLK_i: case SDLK_w: to = UP; break;
+    case SDLK_j: case SDLK_a: to = LEFT; break;
+    case SDLK_k: case SDLK_d: to = RIGHT; break;
+    case SDLK_m: case SDLK_s: to = DOWN; break;
+    case SDLK_UP: to = classic_arrows ? 0 : UP; break;
+    case SDLK_DOWN: to = classic_arrows ? 0 : DOWN; break;
+    case SDLK_LEFT: to = classic_arrows ? wrap_dir(from + 1) : LEFT; break;
+    case SDLK_RIGHT: to = classic_arrows ? wrap_dir(from - 1) : RIGHT; break;
+    case SDLK_ESCAPE: {
+        Key any;
+        print_at(17, 23, "PAUSED", false);
+        get_key(INFINITY, &any);
+        clear_row(23);
+        return;
+    }
+    }
+    if (to && ((to - from) & 1) && num_turns < TURNS) turns[num_turns++] = to;
+}
+
+/* ------------------------------------------------------------------ */
+/* Moving the snake                                                    */
+
+static double next_move;
+
+/* Time of one move, measured by running the 6502 code in a simulator. */
+static double move_ms(void)
+{
+    return (speed * 763 + 32300 + 1320 * num_plums) * 1000 / CPU_HZ;
+}
+
+static void wait_move(void)
+{
+    Key k;
+    next_move = fmax(next_move + move_ms(), now_ms());
+    while (!quit_round && get_key(next_move, &k)) press_play_key(&k);
+}
+
+static void move_tail(void)
+{
+    if (grow_count) {
+        grow_count--;
+        turn_click = 7;
+        return;
+    }
+    int dir = grid[tail_y][tail_x];             /* way the snake left this cell */
+    grid[tail_y][tail_x] = EMPTY;
+    draw_cell(0, 0, tail_x, tail_y);
+    tail_x += dir_dx[dir];
+    tail_y += dir_dy[dir];
+    draw_cell(0x0C + grid[tail_y][tail_x], 12, tail_x, tail_y);
+}
+
+/* Draw the time bars on the side walls; close the gate behind the snake. */
+static void draw_timer(void)
+{
+    random_cell();
+    if (timer_left >= 0x80) timer_left = 0xFF;  /* unlimited */
+    int end = (timer_left >= 0x80 ? 0x70 : timer_left) / 4 + 1;
+    for (int x = 0; x <= LAST; x += LAST) {
+        draw_vline(SHAPE_SOLID, 2, 1, end, x);
+        draw_vline(SHAPE_SOLID, GATE, end + 1, LAST, x);
+    }
+    if (grid[LAST][GATE_X] == EMPTY) {
+        draw_hline(SHAPE_SOLID, GATE, GATE_L, GATE_R, LAST);
+        grid[LAST][GATE_X] = GATE;
+    }
+}
+
+/* Move until something happens; returns HIT_... or the color crashed into. */
+static int run_snake(void)
+{
+    demo_find_apple();
+    for (;;) {
+        if (quit_round) return HIT_QUIT;
+        TRACE_MOVE();
+        for (int i = 0; i < num_plums; i++)
+            if (plums[i].y) move_plum(&plums[i]);
+
+        int dir = head_dir;
+        if (demo_mode) {
+            dir = demo_steer();
+        } else if (num_turns) {
+            dir = turns[0];
+            num_turns--;
+            memmove(turns, turns + 1, sizeof turns - sizeof turns[0]);
+        }
+        int turn = (dir - head_dir) & 3;        /* 1 = left, 3 = right */
+        int shape = head_dir + (turn == 1 ? 0x04 : turn == 3 ? 0x10 : 0x08);
+        if (turn == 1 || turn == 3) {
+            head_dir = dir;
+            turn_click = 16;
+        }
+
+        draw_cell(shape, 12, head_x, head_y);
+        if (belly_flag) overlay_apple(head_x, head_y);
+        belly_flag = false;
+        grid[head_y][head_x] = (uint8_t)head_dir;
+        head_x += dir_dx[head_dir];
+        head_y += dir_dy[head_dir];
+        int hit = scrn(head_x, head_y);
+        draw_cell(head_dir, 12, head_x, head_y);
+
+        if (hit == APPLE) {
+            grid[head_y][head_x] = HEAD;
+            belly_flag = true;
+            turn_click = 32;
+            swallow_sound();
+            /* The original goes on at once here, skipping a beat. */
+            wait_move();
+            return HIT_APPLE;
+        }
+        if (hit != EMPTY) {
+            pause_ms(crash_sound());
+            return hit;
+        }
+        grid[head_y][head_x] = HEAD;
+        if (head_x == GATE_X && head_y == 0) return HIT_EXIT;
+
+        move_tail();
+        if (--timer_left == 0) return HIT_TIMEOUT;
+        draw_timer();
+        move_sound();
+        wait_move();
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Game flow                                                           */
+
+static void init_snake(void)
+{
+    static const Plum start[4] = {{1, 1, 1, 1}, {38, 1, -1, 1}, {1, 38, 1, -1}, {38, 38, -1, -1}};
+    memcpy(plums, start, sizeof plums);
+    head_x = tail_x = GATE_X;
+    head_y = tail_y = LAST;
+    head_dir = UP;
+    grow_count = 10;
+    timer_left = 100;
+    num_turns = 0;
+    belly_flag = false;
+}
+
+static void start_level(void)
+{
+    Key k;
+    apples_shown = apples_eaten = 0;
+    draw_level();
+    show_title = dirty = true;
+    get_key(now_ms() + 1300, &k);               /* any key skips the picture */
+    show_title = false;
+    apples_left = apples_quota;
+    time_limit = level_time;
+    apple_value = level_index * (10 + 5 * num_plums);
+    place_apple();
+    speed = 0x52;
+    print_status();
+    init_snake();
+    next_move = now_ms();
+}
+
+/* Gate at the top, open once all apples are eaten. */
+static void open_exit(void)
+{
+    draw_hline(SHAPE_SOLID, 6, GATE_L, GATE_R, 0);
+    draw_cell(SHAPE_SOLID, 0, GATE_X, 0);
+    grid[0][GATE_X] = EMPTY;
+    time_limit = 0xFF;
+}
+
+static void award_bonus(void)
+{
+    char s[24];
+    score += 2 * (unsigned)apple_value;
+    print_status();
+    draw_hline(SHAPE_APPLE, 9, 13, 26, 16);
+    draw_hline(SHAPE_APPLE, 9, 13, 26, 21);
+    draw_vline(SHAPE_APPLE, 9, 16, 21, 26);
+    draw_vline(SHAPE_APPLE, 9, 16, 21, 13);
+    for (int y = 17; y <= 20; y++) draw_hline(0, 0, 14, 25, y);
+    snprintf(s, sizeof s, "BONUS: %d", 2 * apple_value);
+    print_at(15, 9, s, false);
+    pause_ms(buzz());
+}
+
+static void next_level(void)
+{
+    snakes_at_start = snakes_left;
+    apples_quota = 10;
+    start_level();
+}
+
+/* After a crash. Returns 'q' for the menu, 'n' to skip the level, or ' '. */
+static int crash_prompt(void)
+{
+    Key k;
+    if (demo_mode) return ' ';
+    clear_row(23);
+    print_at(0, 23, "CRASH", true);
+    print_at(5, 23, " PRESS SPACE TO CONTINUE", false);
+    for (;;) {
+        get_key(INFINITY, &k);
+        if (k.sym == SDLK_SPACE || k.sym == SDLK_q || k.sym == SDLK_n) return (int)k.sym;
+    }
+}
+
+/* Ask for the number of plums. No answer for 8 seconds starts the demo. */
+static void title_menu(void)
+{
+    Key k;
+    demo_mode = true;
+    num_plums = demo_plums;
+    if (!demo_shown) { demo_shown = true; return; }
+prompt:
+    clear_row(23);
+    print_at(10, 23, "HOW MANY PLUMS (0-4)?", false);
+    while (get_key(now_ms() + 8000, &k)) {
+        int n = -1;
+        if (k.sym >= SDLK_0 && k.sym <= SDLK_4) n = k.sym - SDLK_0;
+        else if (k.code == SDL_SCANCODE_0 || k.code == SDL_SCANCODE_KP_0) n = 0;
+        else if (k.code >= SDL_SCANCODE_1 && k.code <= SDL_SCANCODE_4) n = k.code - SDL_SCANCODE_1 + 1;
+        else if (k.code >= SDL_SCANCODE_KP_1 && k.code <= SDL_SCANCODE_KP_4) n = k.code - SDL_SCANCODE_KP_1 + 1;
+        if (n >= 0) {
+            num_plums = n;
+            demo_mode = false;
+            return;
+        }
+        if (k.sym == SDLK_c) {
+            if (k.ctrl) {
+                cheat = !cheat;
+                buzz();
+            } else {
+                classic_arrows = !classic_arrows;
+            }
+            clear_row(23);
+            print_at(4, 23, k.ctrl ? (cheat ? "CHEAT MODE ON" : "CHEAT MODE OFF")
+                     : classic_arrows ? "ARROWS: TURN LEFT / TURN RIGHT"
+                                      : "ARROWS: UP, DOWN, LEFT, RIGHT", false);
+            pause_ms(1200);
+            goto prompt;
+        }
+    }
+}
+
+static void new_game(void)
+{
+    update_high_score();
+    title_menu();
+    quit_round = false;
+    score = 0;
+    level_index = first_level;
+    level_shown = 1;
+    snakes_left = 2;
+    next_level();
+}
+
+static void continue_level(void)
+{
+    timer_left = time_limit;
+    print_status();
+    if (speed >= 3) speed -= 2;                 /* faster after every apple */
+}
+
+static void advance_level(bool skipped)
+{
+    level_shown++;
+    level_index++;
+    if (!skipped) {
+        if (snakes_left == snakes_at_start) award_bonus();
+        snakes_left++;
+        pause_ms(extra_snake_sound());
+    }
+    next_level();
+}
+
+static void play_forever(void)
+{
+    new_game();
+    for (;;) {
+        int hit = run_snake();
+        switch (hit) {
+        case HIT_EXIT:
+            advance_level(false);
+            break;
+        case HIT_APPLE:
+            apples_shown--;
+            apples_left--;
+            if (++apples_eaten <= 10) score += (unsigned)apple_value;
+            grow_count += 10;
+            if (apples_left == 0) open_exit();
+            else if (apples_shown == 0) place_apple();
+            continue_level();
+            break;
+        case HIT_TIMEOUT:                       /* 3 more apples to eat */
+            if (apples_left) {
+                apples_quota += 3;
+                apples_left += 3;
+                for (int i = 0; i < 3; i++) place_apple();
+            }
+            continue_level();
+            break;
+        case HIT_QUIT:
+            new_game();
+            break;
+        default: {
+            int key = crash_prompt();
+            if (key == SDLK_n) {
+                advance_level(true);
+            } else if (key == SDLK_q || (!cheat && snakes_left == 0)) {
+                new_game();
+            } else {
+                if (!cheat) snakes_left--;
+                start_level();
+            }
+        }
+        }
+    }
+}
+
+static void unpack_title(void)
+{
+    for (int y = 0; y < LINES; y++)
+        memcpy(title[y], title_image + (y & 7) * 0x400 + (y >> 3 & 7) * 0x80 + (y >> 6) * 40, GRID);
+}
+
+#ifndef SNAKEBYTE_NO_MAIN
+static void fail(const char *what)
+{
+    fprintf(stderr, "snakebyte: %s: %s\n", what, SDL_GetError());
+    exit(1);
+}
+
+int main(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    SDL_SetHint(SDL_HINT_APP_NAME, "Snake Byte");
+    if (SDL_Init(SDL_INIT_VIDEO) < 0) fail("cannot start SDL");
+    atexit(SDL_Quit);
+    window = SDL_CreateWindow("Snake Byte", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                              OUT_W * 2, OUT_H * 2, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+    if (!window) fail("cannot open a window");
+    /* No vsync: it would hold up the keyboard. */
+    renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_TARGETTEXTURE);
+    if (!renderer) fail("cannot create a renderer");
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "nearest");
+    pixels = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, OUT_W, OUT_H);
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
+    sharp = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET,
+                              OUT_W * SHARP, OUT_H * SHARP);
+    if (!pixels || !sharp) fail("cannot create a texture");
+
+    SDL_AudioSpec want = {.freq = RATE, .format = AUDIO_F32SYS, .channels = 1, .samples = 256,
+                          .callback = audio_callback};
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) audio = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
+    if (audio) SDL_PauseAudioDevice(audio, 0);
+    else fprintf(stderr, "snakebyte: no sound: %s\n", SDL_GetError());
+
+    unpack_title();
+    load_high_score();
+    rnd = (int)(time(NULL) % (time_t)(sizeof random_table - 1));
+    play_forever();
+}
+#endif
