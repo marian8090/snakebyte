@@ -24,7 +24,7 @@
 #define NO_WAIT 0
 #endif
 
-enum { GRID = 40, LINES = 192, OUT_W = 560, OUT_H = 384, SHARP = 4 };
+enum { GRID = 40, LINES = 192, DOTS = 560 };
 enum { RIGHT = 1, UP, LEFT, DOWN };                 /* also body cell colors */
 enum { EMPTY = 0, PLUM = 3, WALL = 5, HEAD = 7, GATE = 13, APPLE = 15 };
 enum { HIT_EXIT = 0, HIT_APPLE = 15, HIT_TIMEOUT = 0xFE, HIT_QUIT = 0xFF };
@@ -46,7 +46,8 @@ static bool show_title, dirty = true;
 
 static int head_x, head_y, head_dir, tail_x, tail_y;
 static int grow_count, timer_left, time_limit, level_time, speed, turn_click;
-static bool belly_flag, demo_mode, demo_shown, cheat, muted, classic_arrows;
+static bool belly_flag, demo_mode, demo_shown, cheat, muted;
+static bool classic_arrows = true;          /* left/right turn the snake */
 static int num_plums, level_index, level_shown, rnd;
 static int apples_left, apples_shown, apples_eaten, apples_quota;
 static int snakes_left, snakes_at_start, apple_value;
@@ -119,41 +120,58 @@ static double play(Voice *v)
 
 static SDL_Window *window;
 static SDL_Renderer *renderer;
-static SDL_Texture *pixels, *sharp;
+static SDL_Texture *pixels;
+
+/* Largest picture made of whole screen pixels: every dot (half an Apple II
+ * pixel) is sx wide and every line sy high. By NTSC timing (14.318 MHz dots,
+ * 12.27 MHz for square pixels) a line is 7/3 as high as a dot is wide; sy may
+ * be off by -15% to +8% to allow a larger sx. */
+static SDL_Rect picture_rect(int w, int h)
+{
+    SDL_Rect r = {0, 0, 0, 0};
+    for (int sx = w / DOTS; sx > 0 && !r.w; sx--) {
+        double ideal = sx * 7 / 3.0, best = INFINITY;
+        for (int sy = 1; sy * LINES <= h; sy++) {
+            if (sy < ideal * 0.85 || sy > ideal * 1.08 || fabs(sy - ideal) >= best) continue;
+            best = fabs(sy - ideal);
+            r.w = sx * DOTS;
+            r.h = sy * LINES;
+        }
+    }
+    if (!r.w) {                                 /* tiny window: just fit */
+        double scale = fmin(w / 5.0, h / 4.0);
+        r.w = (int)(5 * scale);
+        r.h = (int)(4 * scale);
+    }
+    r.x = (w - r.w) / 2;
+    r.y = (h - r.h) / 2;
+    return r;
+}
 
 static void present(void)
 {
-    static uint32_t rgb[OUT_H][OUT_W];
+    static uint32_t rgb[LINES][DOTS];
     const uint32_t on = 0xFF33FF33, off = 0xFF000000;
     dirty = false;
     if (!renderer) return;
     for (int y = 0; y < LINES; y++) {
         const uint8_t *row = show_title ? title[y] : screen[y];
-        uint32_t *out = rgb[y * 2];
-        for (int x = 0; x < OUT_W; x++) out[x] = off;
+        for (int x = 0; x < DOTS; x++) rgb[y][x] = off;
         for (int c = 0; c < GRID; c++)
             for (int b = 0; b < 7; b++)
                 if (row[c] >> b & 1) {
                     int x = c * 14 + b * 2 + (row[c] >> 7);
-                    out[x] = on;
-                    if (x + 1 < OUT_W) out[x + 1] = on;
+                    rgb[y][x] = on;
+                    if (x + 1 < DOTS) rgb[y][x + 1] = on;
                 }
-        memcpy(rgb[y * 2 + 1], out, sizeof rgb[0]);
     }
-    SDL_UpdateTexture(pixels, NULL, rgb, sizeof rgb[0]);
-    /* Enlarge by a whole number first, so that pixels stay crisp and even. */
-    SDL_SetRenderTarget(renderer, sharp);
-    SDL_RenderCopy(renderer, pixels, NULL, NULL);
-    SDL_SetRenderTarget(renderer, NULL);
-    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
-    SDL_RenderClear(renderer);
     int w, h;
     SDL_GetRendererOutputSize(renderer, &w, &h);
-    double scale = fmin((double)w / OUT_W, (double)h / OUT_H);
-    SDL_Rect r = {0, 0, (int)(OUT_W * scale), (int)(OUT_H * scale)};
-    r.x = (w - r.w) / 2;
-    r.y = (h - r.h) / 2;
-    SDL_RenderCopy(renderer, sharp, NULL, &r);
+    SDL_Rect r = picture_rect(w, h);
+    SDL_UpdateTexture(pixels, NULL, rgb, sizeof rgb[0]);
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+    SDL_RenderClear(renderer);
+    SDL_RenderCopy(renderer, pixels, NULL, &r);
     SDL_RenderPresent(renderer);
 }
 
@@ -163,6 +181,14 @@ static double now_ms(void)
 }
 
 typedef struct { SDL_Keycode sym; SDL_Scancode code; bool ctrl; } Key;
+
+static void update_high_score(void);
+
+static void quit_game(void)
+{
+    update_high_score();
+    exit(0);
+}
 
 /* Wait for a new key press until `deadline`. False if there was none.
  * Auto-repeat is ignored. Keys that work everywhere are handled here. */
@@ -181,14 +207,14 @@ static bool get_key(double deadline, Key *k)
             if (left < 1) SDL_Delay(1);
             continue;
         }
-        if (e.type == SDL_QUIT) exit(0);
+        if (e.type == SDL_QUIT) quit_game();
         if (e.type == SDL_WINDOWEVENT || e.type == SDL_RENDER_TARGETS_RESET) dirty = true;
         if (e.type != SDL_KEYDOWN || e.key.repeat) continue;
         k->sym = e.key.keysym.sym;
         k->code = e.key.keysym.scancode;
         k->ctrl = e.key.keysym.mod & KMOD_CTRL;
         if (k->code >= SDL_SCANCODE_LCTRL && k->code <= SDL_SCANCODE_RGUI) continue;
-        if (k->ctrl && k->sym == SDLK_q) exit(0);
+        if (k->ctrl && k->sym == SDLK_q) quit_game();
         if (k->ctrl && k->sym == SDLK_s) { muted = !muted; continue; }
         if (k->sym == SDLK_F11) {
             bool full = SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP;
@@ -498,7 +524,9 @@ static void press_play_key(const Key *k)
     case SDLK_ESCAPE: {
         Key any;
         print_at(17, 23, "PAUSED", false);
+        print_at(33, 23, "Q: QUIT", false);
         get_key(INFINITY, &any);
+        if (any.sym == SDLK_q) quit_game();
         clear_row(23);
         return;
     }
@@ -702,6 +730,7 @@ static void title_menu(void)
 prompt:
     clear_row(23);
     print_at(10, 23, "HOW MANY PLUMS (0-4)?", false);
+    print_at(33, 23, "Q: QUIT", false);
     while (get_key(now_ms() + 8000, &k)) {
         int n = -1;
         if (k.sym >= SDLK_0 && k.sym <= SDLK_4) n = k.sym - SDLK_0;
@@ -713,6 +742,7 @@ prompt:
             demo_mode = false;
             return;
         }
+        if (k.sym == SDLK_q) quit_game();
         if (k.sym == SDLK_c) {
             if (k.ctrl) {
                 cheat = !cheat;
@@ -826,17 +856,15 @@ int main(int argc, char **argv)
     if (SDL_Init(SDL_INIT_VIDEO) < 0) fail("cannot start SDL");
     atexit(SDL_Quit);
     window = SDL_CreateWindow("Snake Byte", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                              OUT_W * 2, OUT_H * 2, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+                              DOTS * 2, LINES * 5, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI
+                              | SDL_WINDOW_FULLSCREEN_DESKTOP);
     if (!window) fail("cannot open a window");
     /* No vsync: it would hold up the keyboard. */
-    renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_TARGETTEXTURE);
+    renderer = SDL_CreateRenderer(window, -1, 0);
     if (!renderer) fail("cannot create a renderer");
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "nearest");
-    pixels = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, OUT_W, OUT_H);
-    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
-    sharp = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET,
-                              OUT_W * SHARP, OUT_H * SHARP);
-    if (!pixels || !sharp) fail("cannot create a texture");
+    pixels = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, DOTS, LINES);
+    if (!pixels) fail("cannot create a texture");
 
     SDL_AudioSpec want = {.freq = RATE, .format = AUDIO_F32SYS, .channels = 1, .samples = 256,
                           .callback = audio_callback};

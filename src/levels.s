@@ -1,7 +1,7 @@
 ; Snake Byte level data
 ;
 ; T time | * end of level | H color,x1,x2,y | V color,y1,y2,x
-; P color,x,y | A apples (BCD) | E end. The grid is 40x40; color 0 draws as 5.
+; P color,x,y | A apples (BCD) | E end. The grid is 40x40; color 0 cuts a hole.
 
         .org    $9000
 ; Level 1: no walls, only the settings before the first *

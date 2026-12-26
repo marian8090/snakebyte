@@ -53,15 +53,20 @@ A C port for Linux in green monochrome. Needs a C compiler and SDL2.
 | Key | Action |
 |---|---|
 | 0-4 | Start with that many plums |
-| Arrows, WASD or IJKM | Steer |
-| C (menu) | Arrows steer up/down/left/right, or turn left/right as in the original |
+| Left, Right | Turn left or right, relative to the snake |
+| IJKM or WASD | Steer up, left, right, down (IJKM) or up, left, down, right (WASD) |
+| C (menu) | Switch the arrows to up/down/left/right and back |
 | Ctrl-C (menu) | Cheat mode: no snakes are lost |
-| Esc | Pause |
+| Esc | Pause; then Q quits, any other key continues |
+| Q (menu) | Quit |
 | Space, N, Q (after a crash) | Try again, next level, menu |
 | Ctrl-R | Restart |
 | Ctrl-S | Sound on/off |
-| F11 | Full screen |
-| Ctrl-Q | Quit |
+| F11 | Full screen (the default) or window |
+| Ctrl-Q | Quit at any time |
+
+The picture is scaled by whole numbers only, close to the shape it had on an
+Apple II monitor (about 5:4), so a small window may show wide black borders.
 
 Rules, graphics and speed follow the 6502 code. Differences: auto-repeat and
 useless key presses are ignored instead of queued, there is a normal pause after

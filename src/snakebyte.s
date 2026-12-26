@@ -1515,7 +1515,7 @@ next_level_byte:
 L6E23:
         RTS
 
-; SETCOL, but color 0 becomes 5 so the wall is not seen as empty.
+; SETCOL for walls: color 0 stays 0 (a hole), any other color becomes 5.
 set_wall_color:
         BEQ     L6E28
         LDA     #$05
