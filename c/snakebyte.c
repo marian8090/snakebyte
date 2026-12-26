@@ -266,12 +266,26 @@ static uint32_t artifact_color(const uint8_t *row, int x)
     #undef LIT
 }
 
-static void draw_dots(uint32_t rgb[LINES][DOTS])
+/* A move changes only a few lines, so only those are drawn again: the picture as
+ * dots, and which of its lines the two textures made from it do not have yet. */
+static uint32_t rgb[LINES][DOTS];
+static bool redraw_all = true, pixels_old[LINES], beam_old[LINES];
+
+static void draw_dots(void)
 {
+    static uint8_t drawn[LINES][GRID];
+    static bool drawn_title;
+    static int drawn_view;
     const uint32_t green = 0xFF33FF33, white = 0xFFFFFFFF, off = 0xFF000000;
+    if (show_title != drawn_title || (view ^ drawn_view) & COLOR) redraw_all = true;
+    drawn_title = show_title;
+    drawn_view = view;
     for (int y = 0; y < LINES; y++) {
         const uint8_t *row = show_title ? title[y] : screen[y];
         bool text = !show_title && y >= GRID * 4;
+        if (!redraw_all && !memcmp(drawn[y], row, GRID)) continue;
+        memcpy(drawn[y], row, GRID);
+        pixels_old[y] = beam_old[y] = true;
         for (int x = 0; x < DOTS; x++) rgb[y][x] = off;
         for (int c = 0; c < GRID; c++)
             for (int b = 0; b < 7; b++) {
@@ -283,6 +297,19 @@ static void draw_dots(uint32_t rgb[LINES][DOTS])
                     if (x + 1 < DOTS) rgb[y][x + 1] = on;
                 }
             }
+    }
+    redraw_all = false;
+}
+
+/* Send the lines marked in `old` to a texture `w` wide, and clear the marks. */
+static void upload_lines(SDL_Texture *t, const uint32_t *from, int w, bool *old, int lines)
+{
+    for (int y = 0; y < lines; y++) {
+        if (!old[y]) continue;
+        SDL_Rect part = {0, y, w, 0};
+        while (y < lines && old[y]) old[y++] = false;
+        part.h = y - part.y;
+        SDL_UpdateTexture(t, &part, from + part.y * w, w * (int)sizeof *from);
     }
 }
 
@@ -301,7 +328,6 @@ static SDL_Texture *new_texture(int w, int h, SDL_BlendMode blend, SDL_ScaleMode
 enum { MAX_W = DOTS * 16, GLOW_W = DOTS / 4, GLOW_H = LINES / 2, GLOW_R = 3 };
 
 static uint32_t *beam_dots;             /* what the beam texture holds */
-static bool beam_stale;
 
 /* For each column of the picture: the dot it shows, and how much of the dot
  * before, that dot and the dot after to mix. The weights add up to 256. */
@@ -334,7 +360,7 @@ static bool crt_setup(int w, int h)
     scanlines = new_texture(1, h, SDL_BLENDMODE_MOD, SDL_ScaleModeNearest);
     free(beam_dots);
     beam_dots = malloc(sizeof *beam_dots * (size_t)(w * LINES));
-    beam_stale = true;
+    memset(beam_old, true, sizeof beam_old);
     if (!beam || !scanlines || !glow || !beam_dots) return false;
 
     /* Each dot blends into its neighbors, from its center outwards. */
@@ -355,54 +381,59 @@ static bool crt_setup(int w, int h)
     return true;
 }
 
-static void draw_crt(uint32_t rgb[LINES][DOTS], const SDL_Rect *r)
+/* One line of the beam texture, and the light it adds to the glow. */
+static void draw_beam(int y, int width, int light[GLOW_W][3])
 {
-    static uint32_t old[LINES][DOTS], halo[GLOW_H][GLOW_W];
-    static int light[2][GLOW_H][GLOW_W][3];
-    int first = LINES, last = -1;               /* lines that changed */
+    uint32_t *out = beam_dots + y * width;
+    memset(light, 0, sizeof *light * GLOW_W);
+    for (int x = 0; x < DOTS; x++)
+        for (int ch = 0; ch < 3; ch++) light[x / 4][ch] += rgb[y][x] >> (16 - 8 * ch) & 255;
+    for (int i = 0; i < width; i++) {
+        int x = column[i].dot;
+        uint32_t a = x ? rgb[y][x - 1] : 0, b = rgb[y][x], c = x + 1 < DOTS ? rgb[y][x + 1] : 0;
+        if (a == b && b == c) { out[i] = b | 0xFF000000; continue; }
+        /* Red and blue together, then green. */
+        const uint32_t *w = column[i].weight;
+        uint32_t rb = (a & 0xFF00FF) * w[0] + (b & 0xFF00FF) * w[1] + (c & 0xFF00FF) * w[2];
+        uint32_t g = (a & 0x00FF00) * w[0] + (b & 0x00FF00) * w[1] + (c & 0x00FF00) * w[2];
+        out[i] = 0xFF000000 | (rb >> 8 & 0xFF00FF) | (g >> 8 & 0x00FF00);
+    }
+}
 
-    memset(light, 0, sizeof light);
-    for (int y = 0; y < LINES; y++) {
-        for (int x = 0; x < DOTS; x++)
+static void draw_crt(const SDL_Rect *r)
+{
+    static int light[LINES][GLOW_W][3];         /* of each line */
+    static int side[GLOW_H][GLOW_W][3];         /* of two lines, blurred sideways */
+    static uint32_t halo[GLOW_H][GLOW_W];       /* then up and down */
+    bool halo_old[GLOW_H] = {false};
+
+    for (int y = 0; y < GLOW_H; y++) {
+        if (!beam_old[2 * y] && !beam_old[2 * y + 1]) continue;
+        for (int i = 2 * y; i < 2 * y + 2; i++)
+            if (beam_old[i]) draw_beam(i, r->w, light[i]);
+        for (int x = 0; x < GLOW_W; x++)
+            for (int ch = 0; ch < 3; ch++) {
+                int sum = 0;
+                for (int u = SDL_max(x - GLOW_R, 0); u <= SDL_min(x + GLOW_R, GLOW_W - 1); u++)
+                    sum += (light[2 * y][u][ch] + light[2 * y + 1][u][ch]) * (GLOW_R + 1 - abs(u - x));
+                side[y][x][ch] = sum / 16;
+            }
+        for (int v = SDL_max(y - GLOW_R, 0); v <= SDL_min(y + GLOW_R, GLOW_H - 1); v++) halo_old[v] = true;
+    }
+    for (int y = 0; y < GLOW_H; y++) {
+        if (!halo_old[y]) continue;
+        int sum[GLOW_W][3] = {{0}};
+        for (int v = SDL_max(y - GLOW_R, 0); v <= SDL_min(y + GLOW_R, GLOW_H - 1); v++)
+            for (int x = 0; x < GLOW_W; x++)
+                for (int ch = 0; ch < 3; ch++) sum[x][ch] += side[v][x][ch] * (GLOW_R + 1 - abs(v - y));
+        for (int x = 0; x < GLOW_W; x++) {
+            halo[y][x] = 0xFF;
             for (int ch = 0; ch < 3; ch++)
-                light[0][y / 2][x / 4][ch] += rgb[y][x] >> (16 - 8 * ch) & 255;  /* 8 dots each */
-        if (!beam_stale && !memcmp(old[y], rgb[y], sizeof old[y])) continue;
-        memcpy(old[y], rgb[y], sizeof old[y]);
-        if (first > y) first = y;
-        last = y;
-        uint32_t *out = beam_dots + y * r->w;
-        for (int i = 0; i < r->w; i++) {
-            int x = column[i].dot;
-            uint32_t a = x ? rgb[y][x - 1] : 0, b = rgb[y][x], c = x + 1 < DOTS ? rgb[y][x + 1] : 0;
-            if (a == b && b == c) { out[i] = b | 0xFF000000; continue; }
-            /* Red and blue together, then green. */
-            const uint32_t *w = column[i].weight;
-            uint32_t rb = (a & 0xFF00FF) * w[0] + (b & 0xFF00FF) * w[1] + (c & 0xFF00FF) * w[2];
-            uint32_t g = (a & 0x00FF00) * w[0] + (b & 0x00FF00) * w[1] + (c & 0x00FF00) * w[2];
-            out[i] = 0xFF000000 | (rb >> 8 & 0xFF00FF) | (g >> 8 & 0x00FF00);
+                halo[y][x] = halo[y][x] << 8 | (uint32_t)(sum[x][ch] / 16 / 8 * 2 / 5);
         }
     }
-    beam_stale = false;
-    if (last >= 0) {
-        SDL_Rect part = {0, first, r->w, last - first + 1};
-        SDL_UpdateTexture(beam, &part, beam_dots + first * r->w, r->w * (int)sizeof *beam_dots);
-    }
-
-    /* Blur the glow sideways, then up and down. */
-    for (int pass = 0; pass < 2; pass++)
-        for (int y = 0; y < GLOW_H; y++)
-            for (int x = 0; x < GLOW_W; x++)
-                for (int ch = 0; ch < 3; ch++) {
-                    int sum = 0;
-                    for (int k = -GLOW_R; k <= GLOW_R; k++) {
-                        int u = pass ? x : x + k, v = pass ? y + k : y;
-                        if (u >= 0 && u < GLOW_W && v >= 0 && v < GLOW_H)
-                            sum += light[pass][v][u][ch] * (GLOW_R + 1 - abs(k));
-                    }
-                    if (pass == 0) light[1][y][x][ch] = sum / 16;
-                    else halo[y][x] = (ch ? halo[y][x] : 0xFF) << 8 | (uint32_t)(sum / 16 / 8 * 2 / 5);
-                }
-    SDL_UpdateTexture(glow, NULL, halo, sizeof halo[0]);
+    upload_lines(beam, beam_dots, r->w, beam_old, LINES);
+    upload_lines(glow, halo[0], GLOW_W, halo_old, GLOW_H);
 
     SDL_RenderCopy(renderer, beam, NULL, r);
     SDL_RenderCopy(renderer, scanlines, NULL, r);
@@ -432,19 +463,18 @@ static bool draw_smooth(const SDL_Rect *r)
 
 static void present(void)
 {
-    static uint32_t rgb[LINES][DOTS];
     dirty = false;
     if (!renderer) return;
     int w, h;
     SDL_GetRendererOutputSize(renderer, &w, &h);
     SDL_Rect r = picture_rect(w, h, full_screen());
-    draw_dots(rgb);
+    draw_dots();
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderClear(renderer);
     if ((view & CRT) && r.w >= DOTS && r.w <= MAX_W && r.h >= LINES && crt_setup(r.w, r.h)) {
-        draw_crt(rgb, &r);
+        draw_crt(&r);
     } else {
-        SDL_UpdateTexture(pixels, NULL, rgb, sizeof rgb[0]);
+        upload_lines(pixels, rgb[0], DOTS, pixels_old, LINES);
         bool whole = r.w % DOTS == 0 && r.h % LINES == 0;
         if (whole || !draw_smooth(&r)) SDL_RenderCopy(renderer, pixels, NULL, &r);
     }
@@ -519,6 +549,7 @@ static bool get_key(double deadline, Key *k)
         }
         if (e.type == SDL_QUIT) quit_game();
         if (e.type == SDL_WINDOWEVENT || e.type == SDL_RENDER_TARGETS_RESET) dirty = true;
+        if (e.type == SDL_RENDER_DEVICE_RESET) redraw_all = dirty = true;
         if (e.type != SDL_KEYDOWN || e.key.repeat) continue;
         k->sym = e.key.keysym.sym;
         k->code = e.key.keysym.scancode;

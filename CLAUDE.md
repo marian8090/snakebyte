@@ -44,6 +44,8 @@ static files only.
 - V goes through green, green CRT, color, color CRT. The two plain screens must
   stay exact pixels with no blending in full screen. Colors are those of AppleWin's "Composite
   Idealized" mode.
+- Only lines that changed are drawn again. Whatever changes the look of a line other
+  than its bytes in `screen` or `title` must set `redraw_all`.
 - M mutes, separately for the demo and the game, so it cannot steer: WASD
   replaces the original's IJKM for four directions. The demo's key
   line in row 23 is not in the original, so leave that row out of comparisons.
