@@ -20,6 +20,21 @@ build/snakebyte: c/snakebyte.c c/data.h
 	@mkdir -p build
 	$(CC) -std=c11 -O2 -Wall -Wextra -o $@ $< $$(pkg-config --cflags --libs sdl2) -lm
 
+# Browser version. Needs Emscripten.
+web: build/web/index.html build/web/snakebyte.js
+
+build/web/index.html: web/index.html
+	@mkdir -p build/web
+	cp $< $@
+
+build/web/snakebyte.js: c/snakebyte.c c/data.h
+	@mkdir -p build/web
+	emcc -std=gnu11 -O3 -msimd128 -Wall -Wextra -sUSE_SDL=2 -sASYNCIFY -sALLOW_MEMORY_GROWTH -sSINGLE_FILE -sENVIRONMENT=web \
+	    -sMODULARIZE -sEXPORT_NAME=SnakeByte -o $@ $<
+
+deploy: web
+	cd web && npx wrangler deploy
+
 # Compare the rebuilt files with the ones from the 2018 disk image.
 verify: all
 	cmp build/SNAKEBYTE original/SNAKEBYTE
@@ -30,4 +45,4 @@ verify: all
 clean:
 	rm -rf build
 
-.PHONY: all native verify clean
+.PHONY: all native web deploy verify clean

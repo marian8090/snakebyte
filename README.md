@@ -20,6 +20,7 @@ Disk image: https://brutaldeluxe.fr/projects/snakebyte/
 | `src/levels_builtin.inc` | Copy of the levels inside the game file |
 | `src/title.bin` | Hi-res title picture |
 | `c/` | Native version in C (`data.h` holds the tables from `src/`) |
+| `web/` | Page of the browser version |
 | `original/` | Files from the 2018 disk image (not in the repository) |
 
 ## Building
@@ -75,6 +76,22 @@ speaker clicks. Differences: auto-repeat and useless key presses are ignored
 instead of queued, any key skips the title picture, Ctrl-S works, and the lo-res display, joyport
 and key configuration screen are left out. The high score and the V setting are kept in
 `~/.local/share/snakebyte/`.
+
+## Browser version
+
+The same C code, compiled to WebAssembly. Needs Emscripten.
+
+    make web        # writes to build/web/
+
+The page holds nothing but the game, in exact pixels. Serve `build/web/` with any
+web server, or put it on Cloudflare Workers (settings in `web/wrangler.jsonc`):
+
+    npx wrangler login
+    make deploy
+
+On a touch screen, tap the left or right half to turn. In the menu, tap from left
+to right for 0-4 plums. Tap with a second finger to change the screen. The game
+pauses when its tab is hidden. Settings stay in the browser.
 
 ## Memory map
 

@@ -15,6 +15,12 @@
 #include <string.h>
 #include <time.h>
 #include "data.h"
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#define WEB 1
+#else
+#define WEB 0
+#endif
 
 /* Hooks for test programs that include this file. */
 #ifndef TRACE_MOVE
@@ -82,13 +88,11 @@ static double play_left;            /* cycles to the next flip, or of the tail *
 static bool cone;
 static SDL_AudioDeviceID audio;
 
-static void audio_callback(void *user, Uint8 *stream, int bytes)
+static void render_sound(float *out, int count, double rate)
 {
     static float last_in, last_out;
-    float *out = (float *)stream;
-    const double sample = CPU_HZ / RATE;
-    (void)user;
-    for (int i = 0; i < bytes / (int)sizeof(float); i++) {
+    const double sample = CPU_HZ / rate;
+    for (int i = 0; i < count; i++) {
         double room = sample, high = 0;
         while (play_pos < playing.count && play_left <= room) {
             high += cone ? play_left : 0;
@@ -106,6 +110,49 @@ static void audio_callback(void *user, Uint8 *stream, int bytes)
     }
 }
 
+#if WEB
+/* The page plays each sound as a whole, right after the one before. SDL would
+ * feed it in small pieces from the game's own thread, late and with gaps. */
+EM_JS(double, web_audio_rate, (void), {
+    const a = Module.audio;
+    return a && a.state === 'running' ? a.sampleRate : 0;
+});
+EM_JS(void, web_audio_play, (const float *samples, int count), {
+    const a = Module.audio, rate = a.sampleRate, soon = a.currentTime + 0.005;
+    const b = a.createBuffer(1, count, rate), src = a.createBufferSource();
+    b.copyToChannel(HEAPF32.subarray(samples >> 2, (samples >> 2) + count), 0);
+    let at = Module.audioEnd || 0;
+    if (at < soon || at > soon + 0.05) at = Math.ceil(soon * rate) / rate;
+    src.buffer = b;
+    src.connect(a.destination);
+    src.start(at);
+    Module.audioEnd = at + count / rate;
+});
+
+static void web_play(void)
+{
+    static float samples[200000];
+    double rate = web_audio_rate(), total = play_left;
+    if (rate == 0) {                            /* no key pressed yet */
+        play_pos = playing.count;
+        play_left = 0;
+        return;
+    }
+    for (int i = 1; i < playing.count; i++) total += playing.wait[i];
+    if (playing.count) total += playing.tail;
+    int count = (int)fmin(total * rate / CPU_HZ, 200000);
+    if (count < 1) return;
+    render_sound(samples, count, rate);
+    web_audio_play(samples, count);
+}
+#else
+static void audio_callback(void *user, Uint8 *stream, int bytes)
+{
+    (void)user;
+    render_sound((float *)stream, bytes / (int)sizeof(float), RATE);
+}
+#endif
+
 static void add_wait(int cycles) { draft.tail += cycles; }
 
 static void flip(void)
@@ -122,8 +169,8 @@ static double play(void)
     double total = draft.tail;
     for (int i = 0; i < draft.count; i++) total += draft.wait[i];
     TRACE_SOUND();
-    if (audio) {
-        SDL_LockAudioDevice(audio);
+    if (audio || WEB) {
+        if (!WEB) SDL_LockAudioDevice(audio);
         /* The sound card runs a little behind the game: keep what is left,
          * unless that is too much. */
         int rest = playing.count - play_pos;
@@ -145,7 +192,11 @@ static double play(void)
         playing.tail = draft.count || rest == 0 ? draft.tail : playing.tail + draft.tail;
         playing.count = rest + draft.count;
         play_pos = 0;
+#if WEB
+        web_play();
+#else
         SDL_UnlockAudioDevice(audio);
+#endif
     }
     draft.count = draft.tail = 0;
     return total * 1000 / CPU_HZ;
@@ -232,10 +283,13 @@ static SDL_Texture *new_texture(int w, int h, SDL_BlendMode blend, SDL_ScaleMode
  * between the lines, and a glow around whatever is lit. */
 enum { MAX_SX = 16, GLOW_W = DOTS / 4, GLOW_H = LINES / 2, GLOW_R = 3 };
 
+static uint32_t *beam_dots;             /* what the beam texture holds */
+static bool beam_stale;
+
 static bool crt_setup(int sx, int sy)
 {
     static int old_sx, old_sy;
-    if (sx == old_sx && sy == old_sy) return beam && scanlines && glow;
+    if (sx == old_sx && sy == old_sy) return beam && scanlines && glow && beam_dots;
     old_sx = sx;
     old_sy = sy;
     if (beam) SDL_DestroyTexture(beam);
@@ -243,7 +297,10 @@ static bool crt_setup(int sx, int sy)
     if (!glow) glow = new_texture(GLOW_W, GLOW_H, SDL_BLENDMODE_ADD, SDL_ScaleModeLinear);
     beam = new_texture(DOTS * sx, LINES, SDL_BLENDMODE_NONE, SDL_ScaleModeNearest);
     scanlines = new_texture(1, LINES * sy, SDL_BLENDMODE_MOD, SDL_ScaleModeNearest);
-    if (!beam || !scanlines || !glow) return false;
+    free(beam_dots);
+    beam_dots = malloc(sizeof *beam_dots * (size_t)(DOTS * sx * LINES));
+    beam_stale = true;
+    if (!beam || !scanlines || !glow || !beam_dots) return false;
 
     uint32_t *line = malloc(sizeof *line * (size_t)(LINES * sy));
     if (!line) return false;
@@ -259,12 +316,11 @@ static bool crt_setup(int sx, int sy)
 
 static void draw_crt(uint32_t rgb[LINES][DOTS], const SDL_Rect *r)
 {
-    static uint32_t out[DOTS * MAX_SX], halo[GLOW_H][GLOW_W];
+    static uint32_t old[LINES][DOTS], halo[GLOW_H][GLOW_W];
     static int light[2][GLOW_H][GLOW_W][3];
     int sx = r->w / DOTS;
     uint32_t weight[MAX_SX][3];
-    void *to;
-    int pitch;
+    int first = LINES, last = -1;               /* lines that changed */
 
     /* Each dot blends into its neighbors, from its center outwards. */
     for (int i = 0; i < sx; i++) {
@@ -275,9 +331,16 @@ static void draw_crt(uint32_t rgb[LINES][DOTS], const SDL_Rect *r)
         }
         for (int k = 0; k < 3; k++) weight[i][k] = (uint32_t)(256 * w[k] / sum);
     }
-    if (SDL_LockTexture(beam, NULL, &to, &pitch) < 0) return;
     memset(light, 0, sizeof light);
     for (int y = 0; y < LINES; y++) {
+        for (int x = 0; x < DOTS; x++)
+            for (int ch = 0; ch < 3; ch++)
+                light[0][y / 2][x / 4][ch] += rgb[y][x] >> (16 - 8 * ch) & 255;  /* 8 dots each */
+        if (!beam_stale && !memcmp(old[y], rgb[y], sizeof old[y])) continue;
+        memcpy(old[y], rgb[y], sizeof old[y]);
+        if (first > y) first = y;
+        last = y;
+        uint32_t *out = beam_dots + y * DOTS * sx;
         for (int x = 0; x < DOTS; x++) {
             uint32_t a = x ? rgb[y][x - 1] : 0, b = rgb[y][x], c = x + 1 < DOTS ? rgb[y][x + 1] : 0;
             for (int i = 0; i < sx; i++) {
@@ -288,12 +351,13 @@ static void draw_crt(uint32_t rgb[LINES][DOTS], const SDL_Rect *r)
                 uint32_t g = (a & 0x00FF00) * u + (b & 0x00FF00) * v + (c & 0x00FF00) * w;
                 out[x * sx + i] = 0xFF000000 | (rb >> 8 & 0xFF00FF) | (g >> 8 & 0x00FF00);
             }
-            for (int ch = 0; ch < 3; ch++)
-                light[0][y / 2][x / 4][ch] += b >> (16 - 8 * ch) & 255;         /* 8 dots each */
         }
-        memcpy((char *)to + y * pitch, out, sizeof *out * (size_t)r->w);
     }
-    SDL_UnlockTexture(beam);
+    beam_stale = false;
+    if (last >= 0) {
+        SDL_Rect part = {0, first, DOTS * sx, last - first + 1};
+        SDL_UpdateTexture(beam, &part, beam_dots + first * DOTS * sx, DOTS * sx * (int)sizeof *beam_dots);
+    }
 
     /* Blur the glow sideways, then up and down. */
     for (int pass = 0; pass < 2; pass++)
@@ -341,15 +405,48 @@ static double now_ms(void)
     return (double)SDL_GetPerformanceCounter() * 1000 / (double)SDL_GetPerformanceFrequency();
 }
 
+#if WEB
+/* Sleep until a key, a resize or the deadline; ms < 0 means no deadline. SDL
+ * would wake up every few ms instead, which costs time and is less exact. */
+EM_ASYNC_JS(void, web_sleep, (double ms), {
+    if (!Module.wake) {
+        Module.wake = () => {};
+        for (const type of ['keydown', 'resize', 'focus'])
+            addEventListener(type, () => Module.wake());
+    }
+    await new Promise(done => {
+        const timer = ms < 0 ? 0 : setTimeout(done, ms);
+        Module.wake = () => { clearTimeout(timer); done(); };
+    });
+});
+
+static int next_event(SDL_Event *e, double ms)
+{
+    if (SDL_PollEvent(e)) return 1;
+    if (ms > 0) web_sleep(isinf(ms) ? -1 : ms);
+    return SDL_PollEvent(e);
+}
+#else
+static int next_event(SDL_Event *e, double ms)
+{
+    return isinf(ms) ? SDL_WaitEvent(e) : ms >= 1 ? SDL_WaitEventTimeout(e, (int)ms) : SDL_PollEvent(e);
+}
+#endif
+
 typedef struct { SDL_Keycode sym; SDL_Scancode code; bool ctrl; } Key;
 
 static void update_high_score(void);
 static void save_settings(void);
 
+static bool quit_round;                 /* leave the game for the menu */
+static enum { ASK_NOTHING, ASK_PLUMS, ASK_CRASH } asking;
+
+/* A web page cannot close itself, so there it returns to the menu. */
 static void quit_game(void)
 {
     update_high_score();
-    exit(0);
+    if (!WEB) exit(0);
+    quit_round = true;
 }
 
 static double last_hotkey;          /* when get_key() last handled a key itself */
@@ -363,12 +460,10 @@ static bool get_key(double deadline, Key *k)
         SDL_Event e;
         if (dirty) present();
         double left = deadline - now_ms();
-        int got = isinf(deadline) ? SDL_WaitEvent(&e)
-                : left >= 1 ? SDL_WaitEventTimeout(&e, (int)left) : SDL_PollEvent(&e);
-        if (!got) {
+        if (!next_event(&e, left)) {
             left = deadline - now_ms();
             if (left <= 0) return false;
-            if (left < 1) SDL_Delay(1);
+            if (left < 1 && !WEB) SDL_Delay(1);
             continue;
         }
         if (e.type == SDL_QUIT) quit_game();
@@ -378,7 +473,7 @@ static bool get_key(double deadline, Key *k)
         k->code = e.key.keysym.scancode;
         k->ctrl = e.key.keysym.mod & KMOD_CTRL;
         if (k->code >= SDL_SCANCODE_LCTRL && k->code <= SDL_SCANCODE_RGUI) continue;
-        if (k->ctrl && k->sym == SDLK_q) quit_game();
+        if (k->ctrl && k->sym == SDLK_q) { quit_game(); return true; }
         last_hotkey = now_ms();
         if (k->ctrl && k->sym == SDLK_s) { muted = !muted; continue; }
         if (k->sym == SDLK_v && !k->ctrl) {
@@ -388,6 +483,7 @@ static bool get_key(double deadline, Key *k)
             save_settings();
             continue;
         }
+        if (k->sym == SDLK_F11 && WEB) continue;       /* the page has a button */
         if (k->sym == SDLK_F11) {
             bool full = SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP;
             SDL_SetWindowFullscreen(window, full ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
@@ -474,6 +570,49 @@ static void print_status(void)
 /* ------------------------------------------------------------------ */
 /* Saved file: the high score, then the view (COLOR + CRT)             */
 
+#if WEB
+EM_JS(void, web_save, (unsigned score, int view), {
+    try { localStorage.setItem('snakebyte', score + ' ' + view); } catch (e) {}
+});
+EM_JS(int, web_load, (int field), {
+    try { return parseInt((localStorage.getItem('snakebyte') || '0 0').split(' ')[field]) || 0; }
+    catch (e) { return 0; }
+});
+
+static void load_settings(void)
+{
+    high_score = (unsigned)web_load(0);
+    view = web_load(1) & (COLOR | CRT);
+}
+
+static void save_settings(void) { web_save(high_score, view); }
+
+static void web_key(int sym)
+{
+    SDL_Event e;
+    memset(&e, 0, sizeof e);
+    e.type = SDL_KEYDOWN;
+    e.key.keysym.sym = sym;
+    SDL_PushEvent(&e);
+    EM_ASM({ if (Module.wake) Module.wake(); });
+}
+
+/* A finger at x (0-1): turns left or right; in the menu, picks 0-4 plums from
+ * left to right; after a crash, continues. A second finger changes the screen. */
+EMSCRIPTEN_KEEPALIVE void web_tap(double x, int second)
+{
+    if (second) web_key(SDLK_v);
+    else if (asking == ASK_PLUMS) web_key(SDLK_0 + (int)fmin(x * 5, 4));
+    else if (asking == ASK_CRASH) web_key(SDLK_SPACE);
+    else web_key(x < 0.5 ? SDLK_LEFT : SDLK_RIGHT);
+}
+
+/* The tab was hidden: browsers slow the game down then, so pause it. */
+EMSCRIPTEN_KEEPALIVE void web_hidden(void)
+{
+    if (!demo_mode) web_key(SDLK_PAUSE);
+}
+#else
 static char high_score_path[1024];
 
 static void load_settings(void)
@@ -497,6 +636,7 @@ static void save_settings(void)
     fprintf(f, "%u\n%d\n", high_score, view);
     fclose(f);
 }
+#endif
 
 static void update_high_score(void)
 {
@@ -729,7 +869,6 @@ static int demo_steer(void)
 
 enum { TURNS = 3 };
 static int turns[TURNS], num_turns;     /* directions still to take */
-static bool quit_round;
 
 static int wrap_dir(int d) { return ((d - 1) & 3) + 1; }
 
@@ -755,11 +894,12 @@ static void press_play_key(const Key *k)
     case SDLK_DOWN: to = classic_arrows ? 0 : DOWN; break;
     case SDLK_LEFT: to = classic_arrows ? wrap_dir(from + 1) : LEFT; break;
     case SDLK_RIGHT: to = classic_arrows ? wrap_dir(from - 1) : RIGHT; break;
+    case SDLK_PAUSE:                            /* only pauses, never resumes */
     case SDLK_ESCAPE: {
         Key any;
-        print_at(17, 23, "PAUSED", false);
-        print_at(33, 23, "Q: QUIT", false);
-        get_key(INFINITY, &any);
+        print_at(1, 23, WEB ? "PAUSED                 V:SCREEN  Q:MENU"
+                            : "PAUSED                 V:SCREEN  Q:QUIT", false);
+        do get_key(INFINITY, &any); while (any.sym == SDLK_PAUSE);
         if (any.sym == SDLK_q) quit_game();
         clear_row(23);
         return;
@@ -968,7 +1108,7 @@ static void title_menu(void)
     if (!demo_shown) { demo_shown = true; return; }
 prompt:
     clear_row(23);
-    print_at(1, 23, "HOW MANY PLUMS (0-4)?  V:SCREEN  Q:QUIT", false);
+    print_at(1, 23, WEB ? "HOW MANY PLUMS (0-4)?  V:SCREEN" : "HOW MANY PLUMS (0-4)?  V:SCREEN  Q:QUIT", false);
     while (get_menu_key(&k)) {
         int n = -1;
         if (k.sym >= SDLK_0 && k.sym <= SDLK_4) n = k.sym - SDLK_0;
@@ -1001,7 +1141,9 @@ prompt:
 static void new_game(void)
 {
     update_high_score();
+    asking = ASK_PLUMS;
     title_menu();
+    asking = ASK_NOTHING;
     quit_round = false;
     score = 0;
     level_index = first_level;
@@ -1063,7 +1205,9 @@ static void play_forever(void)
             new_game();
             break;
         default: {
+            asking = ASK_CRASH;
             int key = crash_prompt();
+            asking = ASK_NOTHING;
             if (key == SDLK_n) {
                 advance_level(true);
             } else if (key == SDLK_q || (!cheat && snakes_left == 0)) {
@@ -1095,11 +1239,14 @@ int main(int argc, char **argv)
     (void)argc;
     (void)argv;
     SDL_SetHint(SDL_HINT_APP_NAME, "Snake Byte");
+#if WEB
+    SDL_SetHint(SDL_HINT_EMSCRIPTEN_ASYNCIFY, "0");     /* web_sleep() does all waiting */
+#endif
     if (SDL_Init(SDL_INIT_VIDEO) < 0) fail("cannot start SDL");
     atexit(SDL_Quit);
     window = SDL_CreateWindow("Snake Byte", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                               DOTS * 2, LINES * 5, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI
-                              | SDL_WINDOW_FULLSCREEN_DESKTOP);
+                              | (WEB ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP));
     if (!window) fail("cannot open a window");
     /* No vsync: it would hold up the keyboard. */
     renderer = SDL_CreateRenderer(window, -1, 0);
@@ -1107,11 +1254,13 @@ int main(int argc, char **argv)
     pixels = new_texture(DOTS, LINES, SDL_BLENDMODE_NONE, SDL_ScaleModeNearest);
     if (!pixels) fail("cannot create a texture");
 
+#if !WEB
     SDL_AudioSpec want = {.freq = RATE, .format = AUDIO_F32SYS, .channels = 1, .samples = 256,
                           .callback = audio_callback};
     if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) audio = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
     if (audio) SDL_PauseAudioDevice(audio, 0);
     else fprintf(stderr, "snakebyte: no sound: %s\n", SDL_GetError());
+#endif
 
     unpack_title();
     load_settings();

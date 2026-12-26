@@ -1,0 +1,6 @@
+// Cloudflare Workers static hosting: "make deploy"
+{
+  "name": "snakebyte",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "../build/web" }
+}
