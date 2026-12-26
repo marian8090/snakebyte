@@ -20,6 +20,9 @@
 #ifndef TRACE_MOVE
 #define TRACE_MOVE()
 #endif
+#ifndef TRACE_SOUND
+#define TRACE_SOUND()
+#endif
 #ifndef NO_WAIT
 #define NO_WAIT 0
 #endif
@@ -45,7 +48,8 @@ static uint8_t title[LINES][GRID];
 static bool show_title, dirty = true;
 
 static int head_x, head_y, head_dir, tail_x, tail_y;
-static int grow_count, timer_left, time_limit, level_time, speed, turn_click;
+static int grow_count, timer_left, time_limit, level_time, speed;
+static int turn_click, gulp_pitch;          /* sounds in progress */
 static bool belly_flag, demo_mode, demo_shown, cheat, muted;
 static bool classic_arrows = true;          /* left/right turn the snake */
 static int num_plums, level_index, level_shown, rnd;
@@ -56,62 +60,87 @@ static int demo_plums = 1, first_level = 1;
 static Plum plums[4];
 
 /* ------------------------------------------------------------------ */
-/* Sound: the Apple II speaker flips on each access. A voice is a list  */
-/* of waits, in CPU cycles, each followed by a flip.                    */
+/* Sound: the Apple II speaker flips on each access. A sound is a list   */
+/* of waits, in CPU cycles, each followed by a flip, and a silent tail.  */
+/* There is one speaker, so sounds follow each other and never mix.      */
 
 #define CPU_HZ 1020484.0
-enum { RATE = 44100, VOICE_MAX = 4200 };
+enum { RATE = 44100, FLIPS_MAX = 8500, MAX_LAG = 40000 };
 
-typedef struct { int wait[VOICE_MAX]; int count, pos; double left; bool level; } Voice;
-static Voice clicks, effect, draft;
+typedef struct { int wait[FLIPS_MAX]; int count, tail; } Sound;
+static Sound draft;                 /* being built by add_wait() and flip() */
+static Sound playing;               /* owned by the audio thread, as are these: */
+static int play_pos;
+static double play_left;            /* cycles to the next flip, or of the tail */
+static bool cone;
 static SDL_AudioDeviceID audio;
 
 static void audio_callback(void *user, Uint8 *stream, int bytes)
 {
     static float last_in, last_out;
     float *out = (float *)stream;
-    Voice *voices[2] = {&clicks, &effect};
+    const double sample = CPU_HZ / RATE;
     (void)user;
     for (int i = 0; i < bytes / (int)sizeof(float); i++) {
-        float in = 0;
-        for (int v = 0; v < 2; v++) {
-            Voice *s = voices[v];
-            double room = CPU_HZ / RATE, high = 0;
-            while (s->pos < s->count && s->left <= room) {
-                high += s->level ? s->left : 0;
-                room -= s->left;
-                s->level = !s->level;
-                if (++s->pos < s->count) s->left = s->wait[s->pos];
-            }
-            high += s->level ? room : 0;
-            if (s->pos < s->count) s->left -= room;
-            in += (float)(high / (CPU_HZ / RATE));
+        double room = sample, high = 0;
+        while (play_pos < playing.count && play_left <= room) {
+            high += cone ? play_left : 0;
+            room -= play_left;
+            cone = !cone;
+            play_pos++;
+            play_left = play_pos < playing.count ? playing.wait[play_pos] : playing.tail;
         }
-        last_out = in - last_in + 0.995f * last_out;    /* remove DC */
+        high += cone ? room : 0;
+        play_left = fmax(play_left - room, 0);
+        float in = (float)(high / sample);
+        last_out = in - last_in + 0.998f * last_out;    /* remove DC */
         last_in = in;
-        out[i] = muted ? 0 : 0.16f * last_out;
+        out[i] = muted ? 0 : 0.2f * last_out;
     }
 }
 
-static void add_wait(int cycles)
+static void add_wait(int cycles) { draft.tail += cycles; }
+
+static void flip(void)
 {
-    if (draft.count < VOICE_MAX) draft.wait[draft.count++] = cycles;
+    if (draft.count < FLIPS_MAX) {
+        draft.wait[draft.count++] = draft.tail;
+        draft.tail = 0;
+    }
 }
 
-/* Play the drafted sound; returns its length in ms. */
-static double play(Voice *v)
+/* Play the draft right after the current sound; returns its length in ms. */
+static double play(void)
 {
-    double total = 0;
+    double total = draft.tail;
     for (int i = 0; i < draft.count; i++) total += draft.wait[i];
+    TRACE_SOUND();
     if (audio) {
         SDL_LockAudioDevice(audio);
-        memcpy(v->wait, draft.wait, sizeof(int) * (size_t)draft.count);
-        v->count = draft.count;
-        v->pos = 0;
-        v->left = draft.count ? draft.wait[0] : 0;
+        /* The sound card runs a little behind the game: keep what is left,
+         * unless that is too much. */
+        int rest = playing.count - play_pos;
+        double lag = play_left;
+        for (int i = play_pos + 1; i < playing.count; i++) lag += playing.wait[i];
+        if (rest > 0) lag += playing.tail;
+        if (lag > MAX_LAG || rest + draft.count > FLIPS_MAX) {
+            rest = 0;
+            play_left = playing.tail = 0;
+        }
+        if (rest > 0) {
+            memmove(playing.wait, playing.wait + play_pos, sizeof(int) * (size_t)rest);
+            draft.wait[0] += draft.count ? playing.tail : 0;
+        } else {
+            draft.wait[0] += draft.count ? (int)play_left : 0;
+            play_left = draft.count ? draft.wait[0] : play_left + draft.tail;
+        }
+        memcpy(playing.wait + rest, draft.wait, sizeof(int) * (size_t)draft.count);
+        playing.tail = draft.count || rest == 0 ? draft.tail : playing.tail + draft.tail;
+        playing.count = rest + draft.count;
+        play_pos = 0;
         SDL_UnlockAudioDevice(audio);
     }
-    draft.count = 0;
+    draft.count = draft.tail = 0;
     return total * 1000 / CPU_HZ;
 }
 
@@ -329,40 +358,89 @@ static void update_high_score(void)
 /* ------------------------------------------------------------------ */
 /* Sounds                                                              */
 
+/* All cycle counts below are those of the 6502 code. */
+
 static double buzz(void)
 {
     for (int i = 0; i < 32; i++)
-        for (int x = 128; x > 0; x--) add_wait(5 * x + 16);
-    return play(&effect);
+        for (int x = 128; x > 0; x--) { add_wait(5 * x + (x == 128 && i ? 27 : 16)); flip(); }
+    return play();
 }
 
 static double extra_snake_sound(void)
 {
-    for (int x = 256; x > 0; x--) add_wait(5 * x + 16);
-    for (int x = 1; x <= 256; x++) add_wait(5 * x + 16);
-    return play(&effect);
+    for (int x = 256; x > 0; x--) { add_wait(5 * x + 16); flip(); }
+    for (int x = 0; x < 256; x++) { add_wait(5 * (x ? x : 256) + 16); flip(); }
+    return play();
 }
 
-static double crash_sound(void)                 /* noise */
+static double crash_sound(void)
 {
-    for (int i = 0; i < 255; i++) add_wait(5 * (1 + SDL_GetPerformanceCounter() * 7919 % 251) + 19);
-    return play(&effect);
+    for (int i = 0; i < 255; i++) {
+        add_wait(5 * (crash_delays[i] ? crash_delays[i] : 256) + 18);
+        flip();
+    }
+    return play();
 }
 
-static void swallow_sound(void)
+/* The delay between moves. While it counts, it also buzzes after a turn or
+ * while growing (turn_click) and plays the gulp of a swallowed apple, whose
+ * clicks get longer and longer. So the gulp stops during the rest of a move. */
+static void delay_loop(void)
 {
-    for (int pitch = 1; pitch < 128; pitch += 2) add_wait(pitch * 36 + 30);
-    play(&effect);
+    static uint8_t gulp_count;
+    for (int unit = 0; unit < speed; unit++) {
+        add_wait(12);
+        for (int i = 0; i < 20; i++) {
+            if (gulp_pitch == 0) {
+                add_wait(7);
+            } else if (--gulp_count) {
+                add_wait(19);
+            } else {
+                add_wait(26);
+                flip();
+                gulp_pitch += 2;
+                gulp_count = (uint8_t)gulp_pitch;
+                add_wait(20);
+            }
+            if (gulp_pitch >= 0x80) {
+                gulp_pitch = 0;
+                add_wait(5);
+            }
+            add_wait(demo_mode ? 31 : 42);
+        }
+        add_wait(37);
+        if (turn_click) {
+            add_wait(10);
+            flip();
+            add_wait(10);
+            turn_click--;
+        } else {
+            add_wait(3);
+        }
+        add_wait(11);
+    }
 }
 
-/* The tick of one move, longer after a turn or while growing. */
-static void move_sound(void)
+/* The game logic of one move. The tail costs extra, and comes with a tick. */
+static void logic_time(void)
 {
-    int n = turn_click < speed ? turn_click : speed;
-    turn_click -= n;
-    add_wait(1);
-    while (n--) add_wait(763);
-    play(&clicks);
+    add_wait(1560 + 1363 * num_plums + (demo_mode ? 515 : 0));
+}
+
+static void tick_sound(bool tail_moved)
+{
+    logic_time();
+    if (tail_moved) add_wait(1202);
+    flip();
+}
+
+/* The rest of the move: the time bars, perhaps the closing gate, the delay. */
+static double move_sound(bool gate_closed)
+{
+    add_wait(29193 + (gate_closed ? 2072 : 0));
+    delay_loop();
+    return play();
 }
 
 /* ------------------------------------------------------------------ */
@@ -401,6 +479,7 @@ static void draw_level(void)
     static const int corner[4][2] = {{1, 1}, {38, 1}, {1, 38}, {38, 38}};
     memset(screen, 0, sizeof screen);
     memset(grid, EMPTY, sizeof grid);
+    gulp_pitch = 0;
     for (int i = 0; i < num_plums; i++) grid[corner[i][1]][corner[i][0]] = WALL;
     wall(GATE, 0, 0, LAST, 0);
     wall(GATE, 0, LAST, LAST, LAST);
@@ -452,16 +531,21 @@ static void move_plum(Plum *p)
 
 static int apple_x, apple_y;
 
-static void demo_find_apple(void)
+/* Returns the number of cells searched. */
+static int demo_find_apple(void)
 {
-    for (int x = head_x; x > 0; x--)
-        for (int y = 1; y < LAST; y++)
-            if (grid[y][x] == APPLE) { apple_x = x; apple_y = y; return; }
-    for (int x = head_x; x < LAST; x++)
-        for (int y = 1; y < LAST; y++)
-            if (grid[y][x] == APPLE) { apple_x = x; apple_y = y; return; }
+    int cells = 0;
+    for (int dir = -1; dir <= 1; dir += 2)
+        for (int x = head_x; x > 0 && x < LAST; x += dir)
+            for (int y = 1; y < LAST; y++, cells++)
+                if (grid[y][x] == APPLE) {
+                    apple_x = x;
+                    apple_y = y;
+                    return cells;
+                }
     apple_x = GATE_X;                                   /* none: go to the exit */
     apple_y = 0;
+    return cells;
 }
 
 static bool demo_can_go(int dir)
@@ -539,25 +623,20 @@ static void press_play_key(const Key *k)
 
 static double next_move;
 
-/* Time of one move, measured by running the 6502 code in a simulator. */
-static double move_ms(void)
-{
-    return (speed * 763 + 32300 + 1320 * num_plums) * 1000 / CPU_HZ;
-}
-
-static void wait_move(void)
+/* Wait for the next move, taking key presses meanwhile. */
+static void wait_move(double ms)
 {
     Key k;
-    next_move = fmax(next_move + move_ms(), now_ms());
+    next_move = fmax(next_move + ms, now_ms());
     while (!quit_round && get_key(next_move, &k)) press_play_key(&k);
 }
 
-static void move_tail(void)
+static bool move_tail(void)
 {
     if (grow_count) {
         grow_count--;
         turn_click = 7;
-        return;
+        return false;
     }
     int dir = grid[tail_y][tail_x];             /* way the snake left this cell */
     grid[tail_y][tail_x] = EMPTY;
@@ -565,10 +644,12 @@ static void move_tail(void)
     tail_x += dir_dx[dir];
     tail_y += dir_dy[dir];
     draw_cell(0x0C + grid[tail_y][tail_x], 12, tail_x, tail_y);
+    return true;
 }
 
-/* Draw the time bars on the side walls; close the gate behind the snake. */
-static void draw_timer(void)
+/* Draw the time bars on the side walls. Closes the gate behind the snake;
+ * returns true when it does. */
+static bool draw_timer(void)
 {
     random_cell();
     if (timer_left >= 0x80) timer_left = 0xFF;  /* unlimited */
@@ -577,16 +658,15 @@ static void draw_timer(void)
         draw_vline(SHAPE_SOLID, 2, 1, end, x);
         draw_vline(SHAPE_SOLID, GATE, end + 1, LAST, x);
     }
-    if (grid[LAST][GATE_X] == EMPTY) {
-        draw_hline(SHAPE_SOLID, GATE, GATE_L, GATE_R, LAST);
-        grid[LAST][GATE_X] = GATE;
-    }
+    if (grid[LAST][GATE_X] != EMPTY) return false;
+    draw_hline(SHAPE_SOLID, GATE, GATE_L, GATE_R, LAST);
+    grid[LAST][GATE_X] = GATE;
+    return true;
 }
 
 /* Move until something happens; returns HIT_... or the color crashed into. */
 static int run_snake(void)
 {
-    demo_find_apple();
     for (;;) {
         if (quit_round) return HIT_QUIT;
         TRACE_MOVE();
@@ -621,9 +701,8 @@ static int run_snake(void)
             grid[head_y][head_x] = HEAD;
             belly_flag = true;
             turn_click = 32;
-            swallow_sound();
-            /* The original goes on at once here, skipping a beat. */
-            wait_move();
+            gulp_pitch = 1;
+            logic_time();
             return HIT_APPLE;
         }
         if (hit != EMPTY) {
@@ -633,11 +712,9 @@ static int run_snake(void)
         grid[head_y][head_x] = HEAD;
         if (head_x == GATE_X && head_y == 0) return HIT_EXIT;
 
-        move_tail();
+        tick_sound(move_tail());
         if (--timer_left == 0) return HIT_TIMEOUT;
-        draw_timer();
-        move_sound();
-        wait_move();
+        wait_move(move_sound(draw_timer()));
     }
 }
 
@@ -672,6 +749,7 @@ static void start_level(void)
     speed = 0x52;
     print_status();
     init_snake();
+    demo_find_apple();
     next_move = now_ms();
 }
 
@@ -776,6 +854,10 @@ static void continue_level(void)
 {
     timer_left = time_limit;
     print_status();
+    /* Time to print the status and to search the screen for the next apple,
+     * which the original always does, even when it is not the demo. */
+    add_wait(16400 + (int)(108.55 * demo_find_apple()));
+    wait_move(play());
     if (speed >= 3) speed -= 2;                 /* faster after every apple */
 }
 

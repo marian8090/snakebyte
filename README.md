@@ -68,9 +68,9 @@ A C port for Linux in green monochrome. Needs a C compiler and SDL2.
 The picture is scaled by whole numbers only, close to the shape it had on an
 Apple II monitor (about 5:4), so a small window may show wide black borders.
 
-Rules, graphics and speed follow the 6502 code. Differences: auto-repeat and
-useless key presses are ignored instead of queued, there is a normal pause after
-eating an apple, any key skips the title picture, and the lo-res display, joyport
+Rules, graphics, speed and sound follow the 6502 code, down to the timing of the
+speaker clicks. Differences: auto-repeat and useless key presses are ignored
+instead of queued, any key skips the title picture, Ctrl-S works, and the lo-res display, joyport
 and key configuration screen are left out. The high score is kept in
 `~/.local/share/snakebyte/`.
 
