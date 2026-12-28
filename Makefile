@@ -20,6 +20,20 @@ build/snakebyte: c/snakebyte.c c/data.h
 	@mkdir -p build
 	$(CC) -std=c11 -O2 -Wall -Wextra -o $@ $< $$(pkg-config --cflags --libs sdl2) -lm
 
+# Install the native version on Linux, by default for the current user only.
+PREFIX ?= $(HOME)/.local
+BINDIR = $(PREFIX)/bin
+APPDIR = $(PREFIX)/share/applications
+
+install: native
+	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(APPDIR)"
+	install -m755 build/snakebyte "$(DESTDIR)$(BINDIR)/snakebyte"
+	sed 's|@BINDIR@|$(BINDIR)|' linux/snakebyte.desktop > "$(DESTDIR)$(APPDIR)/snakebyte.desktop"
+	chmod 644 "$(DESTDIR)$(APPDIR)/snakebyte.desktop"
+
+uninstall:
+	rm -f "$(DESTDIR)$(BINDIR)/snakebyte" "$(DESTDIR)$(APPDIR)/snakebyte.desktop"
+
 # Mac app. Needs only Xcode or its command line tools.
 MAC_APP = build/Snake Byte.app
 MAC_CC = clang -std=gnu11 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0
@@ -87,4 +101,4 @@ verify: all
 clean:
 	rm -rf build
 
-.PHONY: all native mac windows web deploy verify clean
+.PHONY: all native install uninstall mac windows web deploy verify clean

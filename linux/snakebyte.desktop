@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Snake Byte
+Comment=Port of the Apple II game
+Exec=@BINDIR@/snakebyte
+Icon=applications-games
+Terminal=false
+Categories=Game;ArcadeGame;

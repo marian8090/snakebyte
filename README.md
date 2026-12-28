@@ -53,6 +53,9 @@ A C port for Linux, in green monochrome or color. Needs a C compiler and SDL2.
     make native
     ./build/snakebyte
 
+`make install` puts it in `~/.local`, with an entry in the app launcher, and
+`make uninstall` removes it. For another place, add for example `PREFIX=/usr/local` to both.
+
 | Key | Action |
 |---|---|
 | 0-4 | Start with that many plums |

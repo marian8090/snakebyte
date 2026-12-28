@@ -9,6 +9,7 @@ memory map; this file is for working on the code.
 | `c/snakebyte.c`, `c/data.h` | C port with SDL2, for desktop and browser |
 | `mac/main.m`, `mac/icon.m` | Mac front end that replaces SDL, and the tool that draws the app icon |
 | `windows/main.c`, `windows/icon.c` | Windows front end that replaces SDL, and the tool that draws its icon |
+| `linux/snakebyte.desktop` | Launcher entry that `make install` fills in |
 | `web/index.html`, `web/wrangler.jsonc` | Page and Cloudflare settings of the browser version |
 | `original/`, `*.po` | Files from the 2018 disk image. Not in git; never commit them |
 | `build/` | Build output, not in git |
@@ -16,6 +17,7 @@ memory map; this file is for working on the code.
 ## Commands
 
     make native         # desktop: build/snakebyte (C compiler, SDL2)
+    make install        # Linux: native version and launcher entry into ~/.local (or PREFIX)
     make mac            # Mac: build/Snake Byte.app (Xcode or its command line tools)
     make windows        # Windows: build/Snake Byte.exe (GCC for Windows)
     make web            # browser: build/web/ (emcc on the PATH)
