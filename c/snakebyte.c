@@ -7,10 +7,10 @@
  * 40x40 lo-res grid is the real playfield and the hi-res picture is a copy of
  * it. Keyboard handling is new: see press_play_key().
  */
-#ifdef SNAKEBYTE_MAC        /* included by mac/main.m, which does the work of SDL */
-#define MAC 1
+#ifdef SNAKEBYTE_NO_SDL        /* included by mac/main.m or windows/main.c, which do the work of SDL */
+#define NO_SDL 1
 #else
-#define MAC 0
+#define NO_SDL 0
 #include <SDL.h>
 #endif
 #include <math.h>
@@ -92,7 +92,7 @@ static Sound playing;               /* owned by the audio thread, as are these: 
 static int play_pos;
 static double play_left;            /* cycles to the next flip, or of the tail */
 static bool cone;
-#if MAC
+#if NO_SDL
 static bool audio;
 #else
 static SDL_AudioDeviceID audio;
@@ -163,7 +163,7 @@ static void web_play(void)
 }
 static void lock_audio(void) {}
 static void unlock_audio(void) { web_play(); }
-#elif !MAC
+#elif !NO_SDL
 static void audio_callback(void *user, Uint8 *stream, int bytes)
 {
     (void)user;
@@ -221,7 +221,7 @@ static double play(void)
 /* ------------------------------------------------------------------ */
 /* Window                                                              */
 
-#if !MAC
+#if !NO_SDL
 static SDL_Window *window;
 static SDL_Renderer *renderer;
 static SDL_Texture *pixels, *beam, *scanlines, *glow, *exact;
@@ -330,7 +330,7 @@ static void draw_dots(void)
     redraw_all = false;
 }
 
-#if !MAC
+#if !NO_SDL
 /* Send the lines marked in `old` to a texture `w` wide, and clear the marks. */
 static void upload_lines(SDL_Texture *t, const uint32_t *from, int w, bool *old, int lines)
 {
@@ -373,6 +373,21 @@ static void mix_columns(int w)
             sum += part[k] = exp(-d * d / (2 * 0.45 * 0.45));
         }
         for (int k = 0; k < 3; k++) column[i].weight[k] = (uint32_t)(256 * part[k] / sum + 1e-9);
+    }
+}
+
+/* One line of the CRT look without the glow, from column `from` up to `to`. */
+static inline void draw_beam(int y, uint32_t *out, int from, int to)
+{
+    for (int i = from; i < to; i++) {
+        int x = column[i].dot;
+        uint32_t a = x ? rgb[y][x - 1] : 0, b = rgb[y][x], c = x + 1 < DOTS ? rgb[y][x + 1] : 0;
+        if (a == b && b == c) { out[i] = b | 0xFF000000; continue; }
+        /* Red and blue together, then green. */
+        const uint32_t *w = column[i].weight;
+        uint32_t rb = (a & 0xFF00FF) * w[0] + (b & 0xFF00FF) * w[1] + (c & 0xFF00FF) * w[2];
+        uint32_t g = (a & 0x00FF00) * w[0] + (b & 0x00FF00) * w[1] + (c & 0x00FF00) * w[2];
+        out[i] = 0xFF000000 | (rb >> 8 & 0xFF00FF) | (g >> 8 & 0x00FF00);
     }
 }
 
@@ -434,7 +449,7 @@ static void draw_glow(void)
     }
 }
 
-#if !MAC
+#if !NO_SDL
 static uint32_t *beam_dots;             /* what the beam texture holds */
 
 static bool crt_setup(int w, int h)
@@ -462,26 +477,10 @@ static bool crt_setup(int w, int h)
     return true;
 }
 
-/* One line of the beam texture. */
-static void draw_beam(int y, int width)
-{
-    uint32_t *out = beam_dots + y * width;
-    for (int i = 0; i < width; i++) {
-        int x = column[i].dot;
-        uint32_t a = x ? rgb[y][x - 1] : 0, b = rgb[y][x], c = x + 1 < DOTS ? rgb[y][x + 1] : 0;
-        if (a == b && b == c) { out[i] = b | 0xFF000000; continue; }
-        /* Red and blue together, then green. */
-        const uint32_t *w = column[i].weight;
-        uint32_t rb = (a & 0xFF00FF) * w[0] + (b & 0xFF00FF) * w[1] + (c & 0xFF00FF) * w[2];
-        uint32_t g = (a & 0x00FF00) * w[0] + (b & 0x00FF00) * w[1] + (c & 0x00FF00) * w[2];
-        out[i] = 0xFF000000 | (rb >> 8 & 0xFF00FF) | (g >> 8 & 0x00FF00);
-    }
-}
-
 static void draw_crt(const SDL_Rect *r)
 {
     for (int y = 0; y < LINES; y++)
-        if (beam_old[y]) draw_beam(y, r->w);
+        if (beam_old[y]) draw_beam(y, beam_dots + y * r->w, 0, r->w);
     draw_glow();
     upload_lines(beam, beam_dots, r->w, beam_old, LINES);
     upload_lines(glow, halo[0], GLOW_W, halo_old, GLOW_H);
@@ -573,7 +572,7 @@ static int next_event(SDL_Event *e, double ms)
     if (ms > 0) web_sleep(isinf(ms) ? -1 : ms);
     return SDL_PollEvent(e);
 }
-#elif !MAC
+#elif !NO_SDL
 static int next_event(SDL_Event *e, double ms)
 {
     return isinf(ms) ? SDL_WaitEvent(e) : ms >= 1 ? SDL_WaitEventTimeout(e, (int)ms) : SDL_PollEvent(e);
@@ -581,10 +580,10 @@ static int next_event(SDL_Event *e, double ms)
 #endif
 
 typedef struct { SDL_Keycode sym; SDL_Scancode code; bool ctrl; } Key;
-#if MAC
-static bool mac_key(double ms, Key *k);
-static bool mac_in_background(void);
-static void mac_settings_path(char *path, size_t size);
+#if NO_SDL
+static bool front_key(double ms, Key *k);
+static bool in_background(void);
+static void settings_path(char *path, size_t size);
 #endif
 
 static void update_high_score(void);
@@ -611,8 +610,8 @@ static bool get_key(double deadline, Key *k)
     for (;;) {
         if (dirty) present();
         double left = deadline - now_ms();
-#if MAC
-        if (!mac_key(left, k)) {
+#if NO_SDL
+        if (!front_key(left, k)) {
             if (deadline <= now_ms()) return false;
             continue;
         }
@@ -807,8 +806,8 @@ static char high_score_path[1024];
 
 static void load_settings(void)
 {
-#if MAC
-    mac_settings_path(high_score_path, sizeof high_score_path);
+#if NO_SDL
+    settings_path(high_score_path, sizeof high_score_path);
 #else
     char *dir = SDL_GetPrefPath(NULL, "snakebyte");
     if (!dir) return;
@@ -1114,8 +1113,8 @@ static void wait_move(double ms)
 {
     Key k;
     next_move = fmax(next_move + ms, now_ms());
-#if MAC
-    if (!demo_mode && mac_in_background()) press_play_key(&(Key){.sym = SDLK_PAUSE});
+#if NO_SDL
+    if (!demo_mode && in_background()) press_play_key(&(Key){.sym = SDLK_PAUSE});
 #endif
     while (!quit_round && get_key(next_move, &k)) press_play_key(&k);
 }
@@ -1426,7 +1425,7 @@ static void unpack_title(void)
         memcpy(title[y], title_image + (y & 7) * 0x400 + (y >> 3 & 7) * 0x80 + (y >> 6) * 40, GRID);
 }
 
-#if !defined SNAKEBYTE_NO_MAIN && !MAC
+#if !defined SNAKEBYTE_NO_MAIN && !NO_SDL
 static void fail(const char *what)
 {
     fprintf(stderr, "snakebyte: %s: %s\n", what, SDL_GetError());

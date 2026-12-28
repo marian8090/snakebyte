@@ -21,6 +21,7 @@ Disk image: https://brutaldeluxe.fr/projects/snakebyte/
 | `src/title.bin` | Hi-res title picture |
 | `c/` | Native version in C (`data.h` holds the tables from `src/`) |
 | `mac/` | Mac app: window, keys, picture and sound for the game in `c/` |
+| `windows/` | Windows app: the same for Windows |
 | `web/` | Page of the browser version |
 | `original/` | Files from the 2018 disk image (not in the repository) |
 
@@ -93,6 +94,22 @@ pauses when you switch to another app, and the demo stops while it cannot be see
 Settings are kept in `~/Library/Application Support/snakebyte/`.
 
 The app is signed for this Mac only. On another Mac, macOS will warn about it.
+
+## Windows app
+
+The same C code with a small native front end instead of SDL: one file of about 170 KB
+that needs nothing but 64-bit Windows 10 (1809) or later. Building it needs GCC and make,
+for example [w64devkit](https://github.com/skeeto/w64devkit) with its `bin` folder on the PATH.
+
+    make windows
+    "build/Snake Byte.exe"
+
+The keys are those of the native version; Alt-Enter does the same as F11, and Alt-F4 quits.
+The game pauses when you switch to another program, and the demo stops while the window is
+minimized, on another virtual desktop, or the screen is off. Settings are kept in
+`%APPDATA%\snakebyte\`.
+
+The app is not signed, so Windows may warn about it on another computer.
 
 ## Browser version
 

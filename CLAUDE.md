@@ -8,6 +8,7 @@ memory map; this file is for working on the code.
 | `src/` | Reconstructed 6502 source (ca65) of the 2018 ProDOS version |
 | `c/snakebyte.c`, `c/data.h` | C port with SDL2, for desktop and browser |
 | `mac/main.m`, `mac/icon.m` | Mac front end that replaces SDL, and the tool that draws the app icon |
+| `windows/main.c`, `windows/icon.c` | Windows front end that replaces SDL, and the tool that draws its icon |
 | `web/index.html`, `web/wrangler.jsonc` | Page and Cloudflare settings of the browser version |
 | `original/`, `*.po` | Files from the 2018 disk image. Not in git; never commit them |
 | `build/` | Build output, not in git |
@@ -16,6 +17,7 @@ memory map; this file is for working on the code.
 
     make native         # desktop: build/snakebyte (C compiler, SDL2)
     make mac            # Mac: build/Snake Byte.app (Xcode or its command line tools)
+    make windows        # Windows: build/Snake Byte.exe (GCC for Windows)
     make web            # browser: build/web/ (emcc on the PATH)
     make deploy         # builds the browser version and puts it online, publicly
     make verify         # 6502 build compared with original/ (cc65)
@@ -25,7 +27,9 @@ memory map; this file is for working on the code.
 
 Emscripten may be installed in `~/.cache/emsdk-snakebyte`; if so, first run
 `. ~/.cache/emsdk-snakebyte/emsdk_env.sh`. `make deploy` needs one
-`npx wrangler login`. The Cloudflare Worker is called `snakebyte` and serves
+`npx wrangler login`. On Windows, GCC and make may be in
+`~/.cache/w64devkit-snakebyte/w64devkit/bin`, and SDL2 for comparisons in
+`~/.cache/sdl2-snakebyte`. The Cloudflare Worker is called `snakebyte` and serves
 static files only.
 
 ## Rules for the C port
@@ -55,13 +59,21 @@ static files only.
   line in row 23 is not in the original, so leave that row out of comparisons.
 - The web page shows the game and nothing else. Browser differences go behind
   `WEB` or `#if WEB`.
-- `mac/main.m` defines `SNAKEBYTE_MAC` and includes `c/snakebyte.c`, which then leaves out
-  everything that uses SDL (`#if !MAC`). Rules, dots, glow and sound stay shared.
+- `mac/main.m` and `windows/main.c` define `SNAKEBYTE_NO_SDL` and include `c/snakebyte.c`, which
+  then leaves out everything that uses SDL (`#if !NO_SDL`). Both provide `front_key()`,
+  `in_background()` and `settings_path()`. Rules, dots, glow and sound stay shared.
 - On the Mac the graphics chip scales the dots and mixes the CRT look. The `crt` shader
   follows `draw_beam()` and `draw_crt()` with the same rounding: change them together.
 - The Mac app must stay idle between moves: no display link, no polling. The speaker is
   switched off after silence. Waits end with a strict timer (`set_alarm()`), because
   AppKit's own timeouts are about 10% late.
+- On Windows the processor draws the picture, on purpose: a move changes so little that a 3D
+  device costs more. `draw_picture()` draws only the rows and columns that changed, and a
+  partial picture must be the same, byte for byte, as a full one. `crt_row()` follows the
+  same steps as `draw_crt()`, `plain_row()` those of the Mac's `plain` shader.
+- The Windows app must also stay idle between moves. It hands each sound to Windows whole
+  (`hand_over()`), so no thread feeds the sound card. Opening the sound card can take 0.4 s, so a
+  short-lived thread does it; the game keeps off `speaker` while `opening` is set.
 
 ## Timing and sound
 
@@ -82,6 +94,11 @@ static files only.
 The Mac version was compared with the SDL one through the hooks below: the same moves,
 picture bytes and clicks; plain screens in full screen are identical, CRT ones differ by at
 most 3 of 255. `CFFIXED_USER_HOME` keeps a test away from the real settings.
+
+The Windows version was compared with the SDL one the same way: plain screens in full screen
+are identical, CRT ones differ by at most 1 of 255. In a window CRT rows that lie exactly on the
+edge of two lines may show the other one. Setting `APPDATA` keeps a test away from the real
+settings. A window without focus pauses the game, so tests that post keys must allow for that.
 
 There is no test suite in the repository. Test programs can include
 `c/snakebyte.c` after defining `SNAKEBYTE_NO_MAIN`, and use these hooks:

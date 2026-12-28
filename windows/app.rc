@@ -1,0 +1,29 @@
+#include <winver.h>
+
+1 ICON "icon.ico"
+1 24 "app.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Snake Byte"
+            VALUE "FileVersion", "1.0"
+            VALUE "InternalName", "snakebyte"
+            VALUE "LegalCopyright", "Game (c) 1982 Chuck Sommerville / Sirius Software. ProDOS version 2018 Brutal Deluxe Software."
+            VALUE "OriginalFilename", "Snake Byte.exe"
+            VALUE "ProductName", "Snake Byte"
+            VALUE "ProductVersion", "1.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

@@ -43,7 +43,7 @@ static double now_ms(void);
 static void lock_audio(void);
 static void unlock_audio(void);
 
-#define SNAKEBYTE_MAC
+#define SNAKEBYTE_NO_SDL
 #include "../c/snakebyte.c"
 
 static double now_ms(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6; }
@@ -256,7 +256,7 @@ static bool settled;                    /* the switch to full screen is over */
 static bool full_screen(void) { return window.styleMask & NSWindowStyleMaskFullScreen; }
 static void toggle_full_screen(void) { [window toggleFullScreen:nil]; }
 static bool visible(void) { return !window || window.occlusionState & NSWindowOcclusionStateVisible; }
-static bool mac_in_background(void) { return window && (!NSApp.active || !visible()); }
+static bool in_background(void) { return window && (!NSApp.active || !visible()); }
 
 static void present(void)
 {
@@ -294,7 +294,7 @@ static void present(void)
     }
 }
 
-/* End the wait in mac_key(). */
+/* End the wait in front_key(). */
 static void wake(void)
 {
     [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint
@@ -345,7 +345,7 @@ static void set_alarm(double ms)
 @end
 
 /* Wait up to `ms` for a new key press. May return early without one. */
-static bool mac_key(double ms, Key *k)
+static bool front_key(double ms, Key *k)
 {
     for (;;) @autoreleasepool {
         bool hold = demo_mode && !visible();    /* nobody is watching the demo */
@@ -373,7 +373,7 @@ static bool mac_key(double ms, Key *k)
 }
 
 /* The same file as with SDL. */
-static void mac_settings_path(char *path, size_t size)
+static void settings_path(char *path, size_t size)
 {
     NSURL *dir = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
                                                       inDomains:NSUserDomainMask].firstObject;
@@ -452,7 +452,7 @@ int main(void)
         toggle_full_screen();
         for (double end = now_ms() + 3000; !settled && now_ms() < end;) {
             Key k;
-            mac_key(end - now_ms(), &k);        /* the game begins when it can be seen */
+            front_key(end - now_ms(), &k);        /* the game begins when it can be seen */
         }
     }
     play_forever();

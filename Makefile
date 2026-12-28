@@ -44,6 +44,24 @@ build/mac/icon.icns: mac/icon.m mac/main.m c/snakebyte.c c/data.h
 	build/mac/icon build/mac/icon.iconset
 	iconutil -c icns -o $@ build/mac/icon.iconset
 
+# Windows app. Needs only GCC for Windows (MinGW-w64), such as w64devkit.
+WIN_CC = gcc -std=gnu11 -Wall -Wextra
+WIN_LIBS = -lole32 -lgdi32 -ldwmapi -limm32
+
+windows: build/windows/snakebyte.exe
+	cp $< "build/Snake Byte.exe"
+
+build/windows/snakebyte.exe: windows/main.c c/snakebyte.c c/data.h build/windows/app.o
+	$(WIN_CC) -O3 -s -mwindows -municode -ffunction-sections -Wl,--gc-sections -o $@ $< build/windows/app.o $(WIN_LIBS)
+
+build/windows/app.o: windows/app.rc windows/app.manifest build/windows/icon.ico
+	windres -I windows -I build/windows -o $@ $<
+
+build/windows/icon.ico: windows/icon.c windows/main.c c/snakebyte.c c/data.h
+	@mkdir -p build/windows
+	$(WIN_CC) -O2 -Wno-unused-function -o build/windows/icon.exe $< $(WIN_LIBS) -lwindowscodecs -luuid
+	build/windows/icon.exe $@
+
 # Browser version. Needs Emscripten.
 web: build/web/index.html build/web/snakebyte.js
 
@@ -69,4 +87,4 @@ verify: all
 clean:
 	rm -rf build
 
-.PHONY: all native mac web deploy verify clean
+.PHONY: all native mac windows web deploy verify clean
