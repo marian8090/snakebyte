@@ -239,18 +239,22 @@ static bool full_screen(void) { return SDL_GetWindowFlags(window) & SDL_WINDOW_F
 /* Where the picture goes. By NTSC timing (14.318 MHz dots, 12.27 MHz for square
  * pixels) a line is 7/3 as high as a dot (half an Apple II pixel) is wide, which
  * makes the picture 5:4. In a window it is as large as fits. In full screen it is
- * made of whole screen pixels: every dot is sx wide and every line sy high, and
- * sy may be off by -15% to +8% to allow a larger sx. */
+ * made of whole screen pixels: every dot is sx wide and every line sy high. The
+ * largest sx wins for which sy is off by at most 8%. Only if there is none, as on
+ * 1440 x 900, may lines be up to 15% too low. */
 static SDL_Rect picture_rect(int w, int h, bool whole)
 {
     SDL_Rect r = {0, 0, 0, 0};
-    for (int sx = w / DOTS; whole && sx > 0 && !r.w; sx--) {
-        double ideal = sx * 7 / 3.0, best = INFINITY;
-        for (int sy = 1; sy * LINES <= h; sy++) {
-            if (sy < ideal * 0.85 || sy > ideal * 1.08 || fabs(sy - ideal) >= best) continue;
-            best = fabs(sy - ideal);
-            r.w = sx * DOTS;
-            r.h = sy * LINES;
+    for (int pass = 0; whole && pass < 2 && !r.w; pass++) {
+        double lowest = pass ? 0.85 : 0.92;
+        for (int sx = w / DOTS; sx > 0 && !r.w; sx--) {
+            double ideal = sx * 7 / 3.0, best = INFINITY;
+            for (int sy = 1; sy * LINES <= h; sy++) {
+                if (sy < ideal * lowest || sy > ideal * 1.08 || fabs(sy - ideal) >= best) continue;
+                best = fabs(sy - ideal);
+                r.w = sx * DOTS;
+                r.h = sy * LINES;
+            }
         }
     }
     if (!r.w) {                                 /* a window, or a tiny screen */
