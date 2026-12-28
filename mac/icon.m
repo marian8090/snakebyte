@@ -1,47 +1,50 @@
-/* Draws the app icon, a snake about to eat an apple, with the game's own shapes:
+/* Draws the app icon, the cobra of the title picture in pure green:
  * icon <folder.iconset> */
 #define SNAKEBYTE_NO_MAIN
 #include "main.m"
 
-enum { CELLS_X = 12, CELLS_Y = 18 };            /* square: a cell is 14 x 28/3 */
+/* The part of the picture to show, in dots and lines. A line is 7/3 as high as a
+ * dot is wide, so this is square. */
+enum { CROP_X = 350, CROP_Y = 15, CROP_W = 210, CROP_H = CROP_W * 3 / 7 };
+enum { BIG = CROP_W * 12 };                     /* whole pixels: 12 a dot, 28 a line */
+
+static CGContextRef canvas(void *pixels, int w, int h)
+{
+    static CGColorSpaceRef srgb;
+    if (!srgb) srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    return CGBitmapContextCreate(pixels, (size_t)w, (size_t)h, 8, (size_t)w * 4, srgb,
+                                 (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+}
 
 int main(int argc, char **argv)
 {
     if (argc < 2) return 1;
     @autoreleasepool {
-        static const int path[] = {RIGHT, RIGHT, RIGHT, RIGHT, RIGHT, RIGHT, UP, UP, UP, UP, LEFT, LEFT, LEFT,
-                                   LEFT, LEFT, UP, UP, UP, UP, RIGHT, RIGHT, RIGHT};
-        const int n = sizeof path / sizeof *path;
-        int x = 2, y = 13;
-        view = COLOR;
-        for (int i = 0; i < n; i++) {           /* shapes as in run_snake() and move_tail() */
-            int turn = i ? (path[i] - path[i - 1]) & 3 : 0;
-            draw_cell(i ? path[i - 1] + (turn == 1 ? 0x04 : turn == 3 ? 0x10 : 0x08) : 0x0C + path[0], 12, x, y);
-            x += dir_dx[path[i]];
-            y += dir_dy[path[i]];
-        }
-        draw_cell(path[n - 1], 12, x, y);
-        draw_cell(SHAPE_APPLE, 9, x + 3, y);
+        unpack_title();
+        show_title = true;
         draw_dots();
+        for (int y = 0; y < LINES; y++)
+            for (int x = 0; x < DOTS; x++) rgb[y][x] = rgb[y][x] & 0xFFFFFF ? 0xFF00FF00 : 0xFF000000;
 
-        CGColorSpaceRef rgb_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        const CGBitmapInfo info = (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little;
-        CGContextRef dots = CGBitmapContextCreate(rgb, DOTS, LINES, 8, DOTS * 4, rgb_space, info);
-        CGImageRef all = CGBitmapContextCreateImage(dots);
-        CGImageRef part = CGImageCreateWithImageInRect(all, CGRectMake(0, 0, CELLS_X * 14, CELLS_Y * 4));
+        /* Enlarge it exactly, then shrink that smoothly to each size. */
+        CGImageRef all = CGBitmapContextCreateImage(canvas(rgb, DOTS, LINES));
+        CGContextRef c = canvas(NULL, BIG, BIG);
+        CGContextSetInterpolationQuality(c, kCGInterpolationNone);
+        CGContextDrawImage(c, CGRectMake(0, 0, BIG, BIG),
+                           CGImageCreateWithImageInRect(all, CGRectMake(CROP_X, CROP_Y, CROP_W, CROP_H)));
+        CGImageRef cobra = CGBitmapContextCreateImage(c);
+
         NSString *dir = @(argv[1]);
         [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
         for (int size = 16; size <= 1024; size *= 2) {
-            CGContextRef c = CGBitmapContextCreate(NULL, (size_t)size, (size_t)size, 8, 0, rgb_space, info);
-            double edge = size * 100 / 1024.0, side = size - 2 * edge, radius = side * 0.225;
+            double side = size * 824 / 1024.0, edge = (size - side) / 2, radius = side * 0.225;
+            double over = size * 8 / 1024.0;    /* 4 pixels a dot in the largest */
             CGRect box = CGRectMake(edge, edge, side, side);
-            CGPathRef shape = CGPathCreateWithRoundedRect(box, radius, radius, NULL);
-            CGContextAddPath(c, shape);
+            c = canvas(NULL, size, size);
+            CGContextAddPath(c, CGPathCreateWithRoundedRect(box, radius, radius, NULL));
             CGContextClip(c);
-            CGContextSetRGBFillColor(c, 0, 0, 0, 1);
-            CGContextFillRect(c, box);
-            CGContextSetInterpolationQuality(c, size > 256 ? kCGInterpolationNone : kCGInterpolationHigh);
-            CGContextDrawImage(c, CGRectInset(box, side * 0.04, side * 0.04), part);
+            CGContextSetInterpolationQuality(c, kCGInterpolationHigh);
+            CGContextDrawImage(c, CGRectInset(box, -over, -over), cobra);
             NSBitmapImageRep *image = [[NSBitmapImageRep alloc] initWithCGImage:CGBitmapContextCreateImage(c)];
             NSData *png = [image representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
             if (size <= 512) [png writeToFile:[dir stringByAppendingFormat:@"/icon_%dx%d.png", size, size] atomically:YES];
