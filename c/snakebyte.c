@@ -27,6 +27,13 @@
 #define WEB 0
 #endif
 
+/* linux/saver.c plays only the demo and shows the pictures itself. */
+#ifdef SNAKEBYTE_SAVER
+#define SAVER 1
+#else
+#define SAVER 0
+#endif
+
 /* Hooks for test programs that include this file. */
 #ifndef TRACE_MOVE
 #define TRACE_MOVE()
@@ -231,6 +238,10 @@ EM_JS(int, web_full_screen, (void), {
     return !!document.fullscreenElement || matchMedia('(display-mode: fullscreen)').matches;
 });
 static bool full_screen(void) { return web_full_screen(); }
+#elif SAVER
+static bool saver_exact = true;
+static bool full_screen(void) { return saver_exact; }
+static void show_picture(void);
 #else
 static bool full_screen(void) { return SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN; }
 #endif
@@ -541,6 +552,9 @@ static void present(void)
         if (whole || !draw_smooth(&r)) SDL_RenderCopy(renderer, pixels, NULL, &r);
     }
     SDL_RenderPresent(renderer);
+#if SAVER
+    show_picture();
+#endif
 }
 
 static double now_ms(void)
@@ -576,6 +590,8 @@ static int next_event(SDL_Event *e, double ms)
     if (ms > 0) web_sleep(isinf(ms) ? -1 : ms);
     return SDL_PollEvent(e);
 }
+#elif SAVER
+static int next_event(SDL_Event *e, double ms);
 #elif !NO_SDL
 static int next_event(SDL_Event *e, double ms)
 {
@@ -723,7 +739,7 @@ static void clear_row(int row)
 static void print_keys(void)
 {
     char s[GRID + 1];
-    if (!demo_mode && !paused) return;
+    if (SAVER || (!demo_mode && !paused)) return;
     snprintf(s, sizeof s, "%s  M:SOUND %s  V:SCREEN%s", demo_mode ? "DEMO  " : "PAUSED",
              (demo_mode ? demo_muted : muted) ? "ON " : "OFF",
              demo_mode ? "  N:LEVEL" : WEB ? "  Q:MENU" : "  Q:QUIT");
@@ -1403,7 +1419,7 @@ static void press_play_key(const Key *k)
     case SDLK_RIGHT: to = classic_arrows ? wrap_dir(from - 1) : RIGHT; break;
     case SDLK_PAUSE:                            /* only pauses, never resumes */
     case SDLK_ESCAPE: {
-        Key any;
+        Key any = {0};
         paused = true;
         print_keys();
         do get_key(INFINITY, &any); while (any.sym == SDLK_PAUSE);
@@ -1621,7 +1637,7 @@ static void title_menu(void)
     Key k;
     demo_mode = true;
     num_plums = demo_plums;
-    if (!demo_shown) { demo_shown = true; return; }
+    if (!demo_shown || SAVER) { demo_shown = true; return; }
 prompt:
     clear_row(23);
     print_at(1, 23, WEB ? "HOW MANY PLUMS (0-4)?  D:DEMO  V:SCREEN" : "PLUMS (0-4)?  D:DEMO  V:SCREEN  Q:QUIT", false);

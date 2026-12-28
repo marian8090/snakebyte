@@ -31,6 +31,29 @@ install: native
 	sed 's|@BINDIR@|$(BINDIR)|' linux/snakebyte.desktop > "$(DESTDIR)$(APPDIR)/snakebyte.desktop"
 	chmod 644 "$(DESTDIR)$(APPDIR)/snakebyte.desktop"
 
+# Screensaver for the Omarchy desktop. Also needs wayland-scanner and wayland-protocols.
+saver: build/saver/snakebyte-saver
+
+SAVER_ID = io.github.marian8090.snakebyte
+SAVER_DIR = $(or $(XDG_CONFIG_HOME),$(HOME)/.config)/omarchy/plugins/$(SAVER_ID)
+WAYLAND_XML = $$(pkg-config --variable=pkgdatadir wayland-protocols)
+
+build/saver/snakebyte-saver: linux/saver.c linux/wlr-layer-shell-unstable-v1.xml c/snakebyte.c c/data.h
+	@mkdir -p build/saver
+	wayland-scanner client-header linux/wlr-layer-shell-unstable-v1.xml build/saver/layer-shell.h
+	wayland-scanner private-code linux/wlr-layer-shell-unstable-v1.xml build/saver/layer-shell.c
+	wayland-scanner private-code $(WAYLAND_XML)/stable/xdg-shell/xdg-shell.xml build/saver/xdg-shell.c
+	wayland-scanner client-header $(WAYLAND_XML)/stable/viewporter/viewporter.xml build/saver/viewporter.h
+	wayland-scanner private-code $(WAYLAND_XML)/stable/viewporter/viewporter.xml build/saver/viewporter.c
+	$(CC) -std=gnu11 -O3 -Wall -Wextra -Ibuild/saver -o $@ $< build/saver/*.c \
+	    $$(pkg-config --cflags --libs sdl2 wayland-client) -lm
+
+# Then: omarchy plugin enable io.github.marian8090.snakebyte
+install-saver: saver
+	install -d "$(SAVER_DIR)"
+	install -m644 omarchy/*.* "$(SAVER_DIR)/"
+	install -m755 build/saver/snakebyte-saver "$(SAVER_DIR)/snakebyte-saver"
+
 uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/snakebyte" "$(DESTDIR)$(APPDIR)/snakebyte.desktop"
 
@@ -101,4 +124,4 @@ verify: all
 clean:
 	rm -rf build
 
-.PHONY: all native install uninstall mac windows web deploy verify clean
+.PHONY: all native install uninstall saver install-saver mac windows web deploy verify clean

@@ -117,6 +117,14 @@ minimized, on another virtual desktop, or the screen is off. Settings are kept i
 
 The app is not signed, so Windows may warn about it on another computer.
 
+## Omarchy screensaver
+
+The demo as a screensaver for the Omarchy desktop, with a bar icon and settings. Needs a C
+compiler, SDL2, wayland-scanner and wayland-protocols. See `omarchy/README.md`.
+
+    make install-saver
+    omarchy plugin enable io.github.marian8090.snakebyte --section right
+
 ## Browser version
 
 The same C code, compiled to WebAssembly. Needs Emscripten.

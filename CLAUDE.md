@@ -9,6 +9,7 @@ memory map; this file is for working on the code.
 | `c/snakebyte.c`, `c/data.h` | C port with SDL2, for desktop and browser |
 | `mac/main.m`, `mac/icon.m` | Mac front end that replaces SDL, and the tool that draws the app icon |
 | `windows/main.c`, `windows/icon.c` | Windows front end that replaces SDL, and the tool that draws its icon |
+| `linux/saver.c`, `omarchy/` | Screensaver program for Wayland, and the Omarchy plugin that starts it |
 | `linux/snakebyte.desktop` | Launcher entry that `make install` fills in |
 | `web/index.html`, `web/wrangler.jsonc` | Page and Cloudflare settings of the browser version |
 | `original/`, `*.po` | Files from the 2018 disk image. Not in git; never commit them |
@@ -18,6 +19,7 @@ memory map; this file is for working on the code.
 
     make native         # desktop: build/snakebyte (C compiler, SDL2)
     make install        # Linux: native version and launcher entry into ~/.local (or PREFIX)
+    make install-saver  # Omarchy screensaver: program and plugin into ~/.config/omarchy/plugins
     make mac            # Mac: build/Snake Byte.app (Xcode or its command line tools)
     make windows        # Windows: build/Snake Byte.exe (GCC for Windows)
     make web            # browser: build/web/ (emcc on the PATH)
@@ -80,6 +82,11 @@ static files only.
 - The Windows app must also stay idle between moves. It hands each sound to Windows whole
   (`hand_over()`), so no thread feeds the sound card. Opening the sound card can take 0.4 s, so a
   short-lived thread does it; the game keeps off `speaker` while `opening` is set.
+
+- `linux/saver.c` defines `SNAKEBYTE_SAVER` and includes `c/snakebyte.c`. It keeps SDL's drawing
+  and sound but draws into memory (SDL's software renderer) and shows the picture on a
+  layer-shell surface itself. There is no SDL window: `window` is NULL. Any input ends it, and
+  while the screen is off (no frame callbacks) the demo waits.
 
 ## Timing and sound
 
