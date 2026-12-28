@@ -79,7 +79,8 @@ scaled by whole numbers only, so every pixel is exact.
 Rules, graphics, speed and sound follow the 6502 code, down to the timing of the
 speaker clicks. Differences: auto-repeat and useless key presses are ignored
 instead of queued, any key skips the title picture, WASD steers
-instead of IJKM, M mutes, the demo shows its keys, and the lo-res display, joyport
+instead of IJKM, M mutes, the demo shows its keys, plays far better and
+leaves the high score alone, and the lo-res display, joyport
 and key configuration screen are left out. The high score and the V and M settings are kept in
 `~/.local/share/snakebyte/`.
 
@@ -151,7 +152,7 @@ pauses when its tab is hidden. Settings stay in the browser.
 - Each apple grows the snake by 10. Running out of time adds 3 apples.
 - Level 1 has no walls: it is the data before the first `*`. `MAKE.LVL.S` starts
   counting after that, so its numbers are one lower than the game's.
-- Demo mode finds an apple on the screen and steers towards it.
+- Demo mode finds an apple on the screen and steers towards it. (The C port plans ahead instead.)
 
 ## Oddities
 

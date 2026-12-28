@@ -838,7 +838,7 @@ static void save_settings(void)
 
 static void update_high_score(void)
 {
-    if (score <= high_score) return;
+    if (demo_mode || score <= high_score) return;     /* the demo plays too well to count */
     high_score = score;
     save_settings();
 }
@@ -1017,49 +1017,194 @@ static void move_plum(Plum *p)
 /* ------------------------------------------------------------------ */
 /* Demo player                                                         */
 
-static int apple_x, apple_y;
+/* The original player heads straight for an apple and looks one cell ahead, so
+ * it soon traps itself. This one knows when each cell of the snake will be free
+ * again and where the plums will be. It takes the shortest way to an apple, but
+ * only if it can also find a way on from there until the whole snake has moved. */
 
-/* Returns the number of cells searched. */
-static int demo_find_apple(void)
+enum { CELLS = GRID * GRID, NEVER = 30000, FORESIGHT = 48, PATIENCE = 600, TRIES = 3 };
+typedef int16_t Map[CELLS];         /* a cell can be entered on moves later than its value */
+static int plum_cells[FORESIGHT + 1][4];    /* on each of the next moves */
+
+static int wrap_dir(int d) { return ((d - 1) & 3) + 1; }
+static int cell_step(int cell, int dir) { return cell + dir_dx[dir] + GRID * dir_dy[dir]; }
+
+/* Returns the number of cells searched for an apple by the original, which takes time. */
+static int apple_search(void)
 {
     int cells = 0;
     for (int dir = -1; dir <= 1; dir += 2)
         for (int x = head_x; x > 0 && x < LAST; x += dir)
             for (int y = 1; y < LAST; y++, cells++)
-                if (grid[y][x] == APPLE) {
-                    apple_x = x;
-                    apple_y = y;
-                    return cells;
-                }
-    apple_x = GATE_X;                                   /* none: go to the exit */
-    apple_y = 0;
+                if (grid[y][x] == APPLE) return cells;
     return cells;
 }
 
-static bool demo_can_go(int dir)
+/* Fill in the map. Returns the number of moves until the whole snake has moved on. */
+static int demo_map(Map busy)
 {
-    int x = head_x + dir_dx[dir], y = head_y + dir_dy[dir];
-    int there = scrn(x, y);
-    if (there != EMPTY && there != APPLE) return false;
-    if (y == 0) return true;
-    for (int d = 1; d <= 4; d++)                        /* not a dead end? */
-        if (scrn(x + dir_dx[d], y + dir_dy[d]) == EMPTY) return true;
-    return false;
+    for (int i = 0; i < CELLS; i++) {
+        int c = grid[i / GRID][i % GRID];
+        busy[i] = c == EMPTY || c == APPLE || c == PLUM ? 0 : NEVER;
+    }
+    int end = grow_count, head = head_y * GRID + head_x;
+    for (int i = tail_y * GRID + tail_x; ; i = cell_step(i, grid[i / GRID][i % GRID])) {
+        busy[i] = (int16_t)++end;
+        if (i == head) break;
+    }
+    for (int x = 0; x < GRID; x++) busy[LAST * GRID + x] = NEVER;      /* the gate closes */
+    return end;
+}
+
+/* Where the plums will be on the next moves, as far as the playfield stays as it is. */
+static void foresee_plums(void)
+{
+    for (int i = 0; i < 4; i++) {
+        Plum p = plums[i];
+        bool there = i < num_plums && p.y;
+        for (int t = 1; t <= FORESIGHT; t++) {
+            plum_cells[t][i] = there ? p.y * GRID + p.x : -1;
+            if (!there) continue;
+            #define FREE(x, y) (scrn(x, y) == EMPTY || scrn(x, y) == PLUM)
+            int nx = p.x + p.dx, ny = p.y + p.dy;
+            if (!FREE(nx, ny)) {
+                bool side = !FREE(nx, p.y), ahead = !FREE(p.x, ny);
+                if (!side && !ahead) side = ahead = true;
+                if (side) { nx = p.x; p.dx = -p.dx; }
+                if (ahead) { ny = p.y; p.dy = -p.dy; }
+            }
+            #undef FREE
+            p.x = nx;
+            p.y = ny;
+            there = ny != 0;
+        }
+    }
+}
+
+static bool demo_free(const Map busy, int cell, int move)
+{
+    if (cell < 0 || cell >= CELLS || busy[cell] >= move) return false;
+    for (int i = 0; i < 4 && move <= FORESIGHT; i++)
+        if (plum_cells[move][i] == cell) return false;
+    return true;
+}
+
+/* The number of cells, up to `enough`, that can be reached from `cell` after
+ * `move`. Those of the snake count if there is room to wait for them. */
+static int demo_room(const Map busy, int cell, int move, int enough)
+{
+    static int16_t queue[CELLS], later[CELLS];
+    static bool seen[CELLS];
+    int count = 0, num_later = 0;
+    memset(seen, false, sizeof seen);
+    queue[count++] = (int16_t)cell;
+    seen[cell] = true;
+    for (int i = 0; count < enough; i++) {
+        if (i == count) {
+            int best = 0;
+            for (int k = 1; k < num_later; k++)
+                if (busy[later[k]] < busy[later[best]]) best = k;
+            if (!num_later || busy[later[best]] - move > count) break;
+            queue[count++] = later[best];
+            later[best] = later[--num_later];
+        }
+        for (int d = 1; d <= 4; d++) {
+            int to = cell_step(queue[i], d);
+            if (to < GRID || seen[to] || busy[to] == NEVER) continue;
+            seen[to] = true;
+            if (busy[to] > move) later[num_later++] = (int16_t)to;
+            else queue[count++] = (int16_t)to;
+        }
+    }
+    return count;
+}
+
+/* The way to stay alive: where there is most room, and close to walls and the
+ * snake so as not to cut up the rest. 0 if there is none. */
+static int demo_wander(const Map busy, int cell, int move, int length)
+{
+    int ways[4], num_ways = 0, best = 0, best_value = -1;
+    for (int d = 1; d <= 4; d++) {
+        int to = cell_step(cell, d);
+        if (to >= GRID && demo_free(busy, to, move)) ways[num_ways++] = d;
+    }
+    if (num_ways == 1) return ways[0];
+    for (int i = 0; i < num_ways; i++) {
+        int to = cell_step(cell, ways[i]), walls = 0;
+        for (int d = 1; d <= 4; d++) walls += busy[cell_step(to, d)] > move;
+        int value = demo_room(busy, to, move, length) * 4 + walls;
+        if (value > best_value) { best_value = value; best = ways[i]; }
+    }
+    return best;
+}
+
+/* Try it out: how many moves can the snake go on from `cell`, entered on `move`?
+ * Stops at `length`, when all of it has moved on. Changes the map. */
+static int demo_survive(Map busy, int cell, int move, int length)
+{
+    int n = 0;
+    for (; n < length; n++) {
+        int dir = demo_wander(busy, cell, ++move, length);
+        if (!dir) break;
+        cell = cell_step(cell, dir);
+        busy[cell] = (int16_t)(move + length);
+    }
+    return n;
 }
 
 static int demo_steer(void)
 {
-    int side = apple_x >= head_x ? RIGHT : LEFT;
-    int order[6], n = 0;
-    if (apple_y != head_y) order[n++] = apple_y > head_y ? DOWN : UP;
-    order[n++] = side;
-    order[n++] = side == RIGHT ? LEFT : RIGHT;
-    if (apple_y >= head_y) order[n++] = DOWN;
-    order[n++] = UP;
-    order[n++] = DOWN;
-    for (int i = 0; i < n; i++)
-        if (demo_can_go(order[i])) return order[i];
-    return head_dir;
+    static Map busy, after, dist;
+    static int16_t from[CELLS], queue[CELLS];
+    static int hungry, last_eaten;
+    int head = head_y * GRID + head_x, length = demo_map(busy), count = 0, goal = 0, tries = 0;
+    foresee_plums();
+    if (apples_eaten != last_eaten || head_y == LAST) hungry = 0;
+    last_eaten = apples_eaten;
+    hungry++;
+
+    /* Shortest ways, straight on where that is no longer. */
+    memset(dist, -1, sizeof dist);
+    dist[head] = 0;
+    queue[count++] = (int16_t)head;
+    for (int i = 0; i < count && !goal; i++) {
+        int cell = queue[i], move = dist[cell], ahead = head_dir;
+        if (cell != head)
+            for (ahead = 1; cell_step(from[cell], ahead) != cell; ahead++) {}
+        if (cell < GRID) {
+            goal = cell;                                    /* the exit */
+        } else if (grid[cell / GRID][cell % GRID] == APPLE && tries++ < TRIES) {
+            /* The tail stays for the move that eats and the 10 that grow. */
+            for (int k = 0; k < CELLS; k++)
+                after[k] = busy[k] == NEVER || busy[k] < move ? busy[k] : (int16_t)(busy[k] + 11);
+            for (int c = cell; c != head; c = from[c]) after[c] = (int16_t)(dist[c] + length + 11);
+            /* Rather risk it than go round forever. */
+            if (hungry > PATIENCE || demo_survive(after, cell, move, length + 11) == length + 11) goal = cell;
+        }
+        for (int k = 0; k < 4; k++) {
+            int d = wrap_dir(ahead + k), to = cell_step(cell, d);
+            if (!demo_free(busy, to, move + 1) || dist[to] >= 0) continue;
+            dist[to] = (int16_t)(move + 1);
+            from[to] = (int16_t)cell;
+            queue[count++] = (int16_t)to;
+        }
+    }
+
+    int best = head_dir, best_moves = -1;
+    for (int k = 0; k < 4; k++) {
+        int d = wrap_dir(head_dir + k), to = cell_step(head, d);
+        if (goal) {
+            while (from[goal] != head) goal = from[goal];
+            if (to == goal) return d;
+        } else if (to >= GRID && demo_free(busy, to, 1)) {  /* nothing to eat safely */
+            memcpy(after, busy, sizeof after);
+            after[to] = (int16_t)(1 + length);
+            int moves = demo_survive(after, to, 1, length) * 2
+                      + (d == demo_wander(busy, head, 1, length));
+            if (moves > best_moves) { best_moves = moves; best = d; }
+        }
+    }
+    return best;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1067,8 +1212,6 @@ static int demo_steer(void)
 
 enum { TURNS = 3 };
 static int turns[TURNS], num_turns;     /* directions still to take */
-
-static int wrap_dir(int d) { return ((d - 1) & 3) + 1; }
 
 /* The Apple II game queued up to 16 keys and used one per move, so repeated
  * or useless keys delayed the next real turn (and unknown keys stopped the
@@ -1241,7 +1384,6 @@ static void start_level(void)
     speed = 0x52;
     print_status();
     init_snake();
-    demo_find_apple();
     next_move = now_ms();
 }
 
@@ -1360,7 +1502,7 @@ static void continue_level(void)
     print_status();
     /* Time to print the status and to search the screen for the next apple,
      * which the original always does, even when it is not the demo. */
-    add_wait(16400 + (int)(108.55 * demo_find_apple()));
+    add_wait(16400 + (int)(108.55 * apple_search()));
     wait_move(play());
     if (speed >= 3) speed -= 2;                 /* faster after every apple */
 }
