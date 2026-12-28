@@ -7,7 +7,12 @@
  * 40x40 lo-res grid is the real playfield and the hi-res picture is a copy of
  * it. Keyboard handling is new: see press_play_key().
  */
+#ifdef SNAKEBYTE_MAC        /* included by mac/main.m, which does the work of SDL */
+#define MAC 1
+#else
+#define MAC 0
 #include <SDL.h>
+#endif
 #include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -87,7 +92,11 @@ static Sound playing;               /* owned by the audio thread, as are these: 
 static int play_pos;
 static double play_left;            /* cycles to the next flip, or of the tail */
 static bool cone;
+#if MAC
+static bool audio;
+#else
 static SDL_AudioDeviceID audio;
+#endif
 
 /* The demo is running, not the menu, which also has demo_mode set. */
 static bool in_demo(void)
@@ -152,12 +161,16 @@ static void web_play(void)
     render_sound(samples, count, rate);
     web_audio_play(samples, count);
 }
-#else
+static void lock_audio(void) {}
+static void unlock_audio(void) { web_play(); }
+#elif !MAC
 static void audio_callback(void *user, Uint8 *stream, int bytes)
 {
     (void)user;
     render_sound((float *)stream, bytes / (int)sizeof(float), RATE);
 }
+static void lock_audio(void) { SDL_LockAudioDevice(audio); }
+static void unlock_audio(void) { SDL_UnlockAudioDevice(audio); }
 #endif
 
 static void add_wait(int cycles) { draft.tail += cycles; }
@@ -177,7 +190,7 @@ static double play(void)
     for (int i = 0; i < draft.count; i++) total += draft.wait[i];
     TRACE_SOUND();
     if (audio || WEB) {
-        if (!WEB) SDL_LockAudioDevice(audio);
+        lock_audio();
         /* The sound card runs a little behind the game: keep what is left,
          * unless that is too much. */
         int rest = playing.count - play_pos;
@@ -199,11 +212,7 @@ static double play(void)
         playing.tail = draft.count || rest == 0 ? draft.tail : playing.tail + draft.tail;
         playing.count = rest + draft.count;
         play_pos = 0;
-#if WEB
-        web_play();
-#else
-        SDL_UnlockAudioDevice(audio);
-#endif
+        unlock_audio();
     }
     draft.count = draft.tail = 0;
     return total * 1000 / CPU_HZ;
@@ -212,6 +221,7 @@ static double play(void)
 /* ------------------------------------------------------------------ */
 /* Window                                                              */
 
+#if !MAC
 static SDL_Window *window;
 static SDL_Renderer *renderer;
 static SDL_Texture *pixels, *beam, *scanlines, *glow, *exact;
@@ -223,6 +233,7 @@ EM_JS(int, web_full_screen, (void), {
 static bool full_screen(void) { return web_full_screen(); }
 #else
 static bool full_screen(void) { return SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN; }
+#endif
 #endif
 
 /* Where the picture goes. By NTSC timing (14.318 MHz dots, 12.27 MHz for square
@@ -319,6 +330,7 @@ static void draw_dots(void)
     redraw_all = false;
 }
 
+#if !MAC
 /* Send the lines marked in `old` to a texture `w` wide, and clear the marks. */
 static void upload_lines(SDL_Texture *t, const uint32_t *from, int w, bool *old, int lines)
 {
@@ -340,16 +352,29 @@ static SDL_Texture *new_texture(int w, int h, SDL_BlendMode blend, SDL_ScaleMode
     }
     return t;
 }
+#endif
 
 /* The CRT look: dots with soft edges, a round beam that leaves dark gaps
  * between the lines, and a glow around whatever is lit. */
 enum { MAX_W = DOTS * 16, GLOW_W = DOTS / 4, GLOW_H = LINES / 2, GLOW_R = 3 };
 
-static uint32_t *beam_dots;             /* what the beam texture holds */
-
 /* For each column of the picture: the dot it shows, and how much of the dot
  * before, that dot and the dot after to mix. The weights add up to 256. */
 static struct { int dot; uint32_t weight[3]; } column[MAX_W];
+
+/* Each dot blends into its neighbors, from its center outwards. */
+static void mix_columns(int w)
+{
+    for (int i = 0; i < w; i++) {
+        double pos = (i + 0.5) * DOTS / w, sum = 0, part[3];
+        column[i].dot = (int)pos;
+        for (int k = 0; k < 3; k++) {
+            double d = pos - column[i].dot - 0.5 - (k - 1);
+            sum += part[k] = exp(-d * d / (2 * 0.45 * 0.45));
+        }
+        for (int k = 0; k < 3; k++) column[i].weight[k] = (uint32_t)(256 * part[k] / sum + 1e-9);
+    }
+}
 
 /* Brightness of row y of the picture, h rows high. */
 static double beam_light(int y, int h)
@@ -365,70 +390,27 @@ static double beam_light(int y, int h)
     return h % LINES ? 0.6 + (sum / parts - 0.6) * contrast : sum;
 }
 
-static bool crt_setup(int w, int h)
+/* The light that one line adds to the glow. */
+static void add_light(int y, int light[GLOW_W][3])
 {
-    static int old_w, old_h;
-    if (w == old_w && h == old_h) return beam && scanlines && glow && beam_dots;
-    old_w = w;
-    old_h = h;
-    if (beam) SDL_DestroyTexture(beam);
-    if (scanlines) SDL_DestroyTexture(scanlines);
-    if (!glow) glow = new_texture(GLOW_W, GLOW_H, SDL_BLENDMODE_ADD, SDL_ScaleModeLinear);
-    beam = new_texture(w, LINES, SDL_BLENDMODE_NONE, SDL_ScaleModeNearest);
-    scanlines = new_texture(1, h, SDL_BLENDMODE_MOD, SDL_ScaleModeNearest);
-    free(beam_dots);
-    beam_dots = malloc(sizeof *beam_dots * (size_t)(w * LINES));
-    memset(beam_old, true, sizeof beam_old);
-    if (!beam || !scanlines || !glow || !beam_dots) return false;
-
-    /* Each dot blends into its neighbors, from its center outwards. */
-    for (int i = 0; i < w; i++) {
-        double pos = (i + 0.5) * DOTS / w, sum = 0, part[3];
-        column[i].dot = (int)pos;
-        for (int k = 0; k < 3; k++) {
-            double d = pos - column[i].dot - 0.5 - (k - 1);
-            sum += part[k] = exp(-d * d / (2 * 0.45 * 0.45));
-        }
-        for (int k = 0; k < 3; k++) column[i].weight[k] = (uint32_t)(256 * part[k] / sum + 1e-9);
-    }
-    uint32_t *line = malloc(sizeof *line * (size_t)h);
-    if (!line) return false;
-    for (int y = 0; y < h; y++) line[y] = 0xFF000000 | (uint32_t)(255 * beam_light(y, h)) * 0x010101u;
-    SDL_UpdateTexture(scanlines, NULL, line, sizeof *line);
-    free(line);
-    return true;
-}
-
-/* One line of the beam texture, and the light it adds to the glow. */
-static void draw_beam(int y, int width, int light[GLOW_W][3])
-{
-    uint32_t *out = beam_dots + y * width;
     memset(light, 0, sizeof *light * GLOW_W);
     for (int x = 0; x < DOTS; x++)
         for (int ch = 0; ch < 3; ch++) light[x / 4][ch] += rgb[y][x] >> (16 - 8 * ch) & 255;
-    for (int i = 0; i < width; i++) {
-        int x = column[i].dot;
-        uint32_t a = x ? rgb[y][x - 1] : 0, b = rgb[y][x], c = x + 1 < DOTS ? rgb[y][x + 1] : 0;
-        if (a == b && b == c) { out[i] = b | 0xFF000000; continue; }
-        /* Red and blue together, then green. */
-        const uint32_t *w = column[i].weight;
-        uint32_t rb = (a & 0xFF00FF) * w[0] + (b & 0xFF00FF) * w[1] + (c & 0xFF00FF) * w[2];
-        uint32_t g = (a & 0x00FF00) * w[0] + (b & 0x00FF00) * w[1] + (c & 0x00FF00) * w[2];
-        out[i] = 0xFF000000 | (rb >> 8 & 0xFF00FF) | (g >> 8 & 0x00FF00);
-    }
 }
 
-static void draw_crt(const SDL_Rect *r)
+/* The glow, from the lines marked in `beam_old`. */
+static uint32_t halo[GLOW_H][GLOW_W];
+static bool halo_old[GLOW_H];               /* rows its texture does not have yet */
+
+static void draw_glow(void)
 {
     static int light[LINES][GLOW_W][3];         /* of each line */
     static int side[GLOW_H][GLOW_W][3];         /* of two lines, blurred sideways */
-    static uint32_t halo[GLOW_H][GLOW_W];       /* then up and down */
-    bool halo_old[GLOW_H] = {false};
 
     for (int y = 0; y < GLOW_H; y++) {
         if (!beam_old[2 * y] && !beam_old[2 * y + 1]) continue;
         for (int i = 2 * y; i < 2 * y + 2; i++)
-            if (beam_old[i]) draw_beam(i, r->w, light[i]);
+            if (beam_old[i]) add_light(i, light[i]);
         for (int x = 0; x < GLOW_W; x++)
             for (int ch = 0; ch < 3; ch++) {
                 int sum = 0;
@@ -450,6 +432,57 @@ static void draw_crt(const SDL_Rect *r)
                 halo[y][x] = halo[y][x] << 8 | (uint32_t)(sum[x][ch] / 16 / 8 * 2 / 5);
         }
     }
+}
+
+#if !MAC
+static uint32_t *beam_dots;             /* what the beam texture holds */
+
+static bool crt_setup(int w, int h)
+{
+    static int old_w, old_h;
+    if (w == old_w && h == old_h) return beam && scanlines && glow && beam_dots;
+    old_w = w;
+    old_h = h;
+    if (beam) SDL_DestroyTexture(beam);
+    if (scanlines) SDL_DestroyTexture(scanlines);
+    if (!glow) glow = new_texture(GLOW_W, GLOW_H, SDL_BLENDMODE_ADD, SDL_ScaleModeLinear);
+    beam = new_texture(w, LINES, SDL_BLENDMODE_NONE, SDL_ScaleModeNearest);
+    scanlines = new_texture(1, h, SDL_BLENDMODE_MOD, SDL_ScaleModeNearest);
+    free(beam_dots);
+    beam_dots = malloc(sizeof *beam_dots * (size_t)(w * LINES));
+    memset(beam_old, true, sizeof beam_old);
+    if (!beam || !scanlines || !glow || !beam_dots) return false;
+
+    mix_columns(w);
+    uint32_t *line = malloc(sizeof *line * (size_t)h);
+    if (!line) return false;
+    for (int y = 0; y < h; y++) line[y] = 0xFF000000 | (uint32_t)(255 * beam_light(y, h)) * 0x010101u;
+    SDL_UpdateTexture(scanlines, NULL, line, sizeof *line);
+    free(line);
+    return true;
+}
+
+/* One line of the beam texture. */
+static void draw_beam(int y, int width)
+{
+    uint32_t *out = beam_dots + y * width;
+    for (int i = 0; i < width; i++) {
+        int x = column[i].dot;
+        uint32_t a = x ? rgb[y][x - 1] : 0, b = rgb[y][x], c = x + 1 < DOTS ? rgb[y][x + 1] : 0;
+        if (a == b && b == c) { out[i] = b | 0xFF000000; continue; }
+        /* Red and blue together, then green. */
+        const uint32_t *w = column[i].weight;
+        uint32_t rb = (a & 0xFF00FF) * w[0] + (b & 0xFF00FF) * w[1] + (c & 0xFF00FF) * w[2];
+        uint32_t g = (a & 0x00FF00) * w[0] + (b & 0x00FF00) * w[1] + (c & 0x00FF00) * w[2];
+        out[i] = 0xFF000000 | (rb >> 8 & 0xFF00FF) | (g >> 8 & 0x00FF00);
+    }
+}
+
+static void draw_crt(const SDL_Rect *r)
+{
+    for (int y = 0; y < LINES; y++)
+        if (beam_old[y]) draw_beam(y, r->w);
+    draw_glow();
     upload_lines(beam, beam_dots, r->w, beam_old, LINES);
     upload_lines(glow, halo[0], GLOW_W, halo_old, GLOW_H);
 
@@ -512,6 +545,13 @@ static double now_ms(void)
     return (double)SDL_GetPerformanceCounter() * 1000 / (double)SDL_GetPerformanceFrequency();
 }
 
+static void toggle_full_screen(void)
+{
+    bool full = SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP;
+    SDL_SetWindowFullscreen(window, full ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+}
+#endif
+
 #if WEB
 /* Sleep until a key, a resize or the deadline; ms < 0 means no deadline. SDL
  * would wake up every few ms instead, which costs time and is less exact. */
@@ -533,7 +573,7 @@ static int next_event(SDL_Event *e, double ms)
     if (ms > 0) web_sleep(isinf(ms) ? -1 : ms);
     return SDL_PollEvent(e);
 }
-#else
+#elif !MAC
 static int next_event(SDL_Event *e, double ms)
 {
     return isinf(ms) ? SDL_WaitEvent(e) : ms >= 1 ? SDL_WaitEventTimeout(e, (int)ms) : SDL_PollEvent(e);
@@ -541,6 +581,11 @@ static int next_event(SDL_Event *e, double ms)
 #endif
 
 typedef struct { SDL_Keycode sym; SDL_Scancode code; bool ctrl; } Key;
+#if MAC
+static bool mac_key(double ms, Key *k);
+static bool mac_in_background(void);
+static void mac_settings_path(char *path, size_t size);
+#endif
 
 static void update_high_score(void);
 static void save_settings(void);
@@ -564,9 +609,15 @@ static bool get_key(double deadline, Key *k)
 {
     if (NO_WAIT) return false;
     for (;;) {
-        SDL_Event e;
         if (dirty) present();
         double left = deadline - now_ms();
+#if MAC
+        if (!mac_key(left, k)) {
+            if (deadline <= now_ms()) return false;
+            continue;
+        }
+#else
+        SDL_Event e;
         if (!next_event(&e, left)) {
             left = deadline - now_ms();
             if (left <= 0) return false;
@@ -581,6 +632,7 @@ static bool get_key(double deadline, Key *k)
         k->code = e.key.keysym.scancode;
         k->ctrl = e.key.keysym.mod & KMOD_CTRL;
         if (k->code >= SDL_SCANCODE_LCTRL && k->code <= SDL_SCANCODE_RGUI) continue;
+#endif
         if (k->ctrl && k->sym == SDLK_q) { quit_game(); return true; }
         last_hotkey = now_ms();
         if (k->sym == SDLK_v && !k->ctrl) {
@@ -600,8 +652,7 @@ static bool get_key(double deadline, Key *k)
         }
         if (k->sym == SDLK_F11 && WEB) continue;       /* up to the browser */
         if (k->sym == SDLK_F11) {
-            bool full = SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP;
-            SDL_SetWindowFullscreen(window, full ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+            toggle_full_screen();
             continue;
         }
         return true;
@@ -756,10 +807,14 @@ static char high_score_path[1024];
 
 static void load_settings(void)
 {
+#if MAC
+    mac_settings_path(high_score_path, sizeof high_score_path);
+#else
     char *dir = SDL_GetPrefPath(NULL, "snakebyte");
     if (!dir) return;
     snprintf(high_score_path, sizeof high_score_path, "%shighscore", dir);
     SDL_free(dir);
+#endif
     FILE *f = fopen(high_score_path, "r");
     if (!f) return;
     int v = 0, m = 0;
@@ -1059,6 +1114,9 @@ static void wait_move(double ms)
 {
     Key k;
     next_move = fmax(next_move + ms, now_ms());
+#if MAC
+    if (!demo_mode && mac_in_background()) press_play_key(&(Key){.sym = SDLK_PAUSE});
+#endif
     while (!quit_round && get_key(next_move, &k)) press_play_key(&k);
 }
 
@@ -1368,7 +1426,7 @@ static void unpack_title(void)
         memcpy(title[y], title_image + (y & 7) * 0x400 + (y >> 3 & 7) * 0x80 + (y >> 6) * 40, GRID);
 }
 
-#ifndef SNAKEBYTE_NO_MAIN
+#if !defined SNAKEBYTE_NO_MAIN && !MAC
 static void fail(const char *what)
 {
     fprintf(stderr, "snakebyte: %s: %s\n", what, SDL_GetError());

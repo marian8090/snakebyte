@@ -1,12 +1,13 @@
 # Snake Byte
 
-Three versions of one Apple II game. `README.md` covers players' keys and the
+Versions of one Apple II game. `README.md` covers players' keys and the
 memory map; this file is for working on the code.
 
 | Path | Contents |
 |---|---|
 | `src/` | Reconstructed 6502 source (ca65) of the 2018 ProDOS version |
 | `c/snakebyte.c`, `c/data.h` | C port with SDL2, for desktop and browser |
+| `mac/main.m`, `mac/icon.m` | Mac front end that replaces SDL, and the tool that draws the app icon |
 | `web/index.html`, `web/wrangler.jsonc` | Page and Cloudflare settings of the browser version |
 | `original/`, `*.po` | Files from the 2018 disk image. Not in git; never commit them |
 | `build/` | Build output, not in git |
@@ -14,6 +15,7 @@ memory map; this file is for working on the code.
 ## Commands
 
     make native         # desktop: build/snakebyte (C compiler, SDL2)
+    make mac            # Mac: build/Snake Byte.app (Xcode or its command line tools)
     make web            # browser: build/web/ (emcc on the PATH)
     make deploy         # builds the browser version and puts it online, publicly
     make verify         # 6502 build compared with original/ (cc65)
@@ -53,6 +55,13 @@ static files only.
   line in row 23 is not in the original, so leave that row out of comparisons.
 - The web page shows the game and nothing else. Browser differences go behind
   `WEB` or `#if WEB`.
+- `mac/main.m` defines `SNAKEBYTE_MAC` and includes `c/snakebyte.c`, which then leaves out
+  everything that uses SDL (`#if !MAC`). Rules, dots, glow and sound stay shared.
+- On the Mac the graphics chip scales the dots and mixes the CRT look. The `crt` shader
+  follows `draw_beam()` and `draw_crt()` with the same rounding: change them together.
+- The Mac app must stay idle between moves: no display link, no polling. The speaker is
+  switched off after silence. Waits end with a strict timer (`set_alarm()`), because
+  AppKit's own timeouts are about 10% late.
 
 ## Timing and sound
 
@@ -69,6 +78,10 @@ static files only.
 - `crash_delays` in `c/data.h` comes from Apple II ROM bytes.
 
 ## Testing
+
+The Mac version was compared with the SDL one through the hooks below: the same moves,
+picture bytes and clicks; plain screens in full screen are identical, CRT ones differ by at
+most 3 of 255. `CFFIXED_USER_HOME` keeps a test away from the real settings.
 
 There is no test suite in the repository. Test programs can include
 `c/snakebyte.c` after defining `SNAKEBYTE_NO_MAIN`, and use these hooks:

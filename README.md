@@ -20,6 +20,7 @@ Disk image: https://brutaldeluxe.fr/projects/snakebyte/
 | `src/levels_builtin.inc` | Copy of the levels inside the game file |
 | `src/title.bin` | Hi-res title picture |
 | `c/` | Native version in C (`data.h` holds the tables from `src/`) |
+| `mac/` | Mac app: window, keys, picture and sound for the game in `c/` |
 | `web/` | Page of the browser version |
 | `original/` | Files from the 2018 disk image (not in the repository) |
 
@@ -77,6 +78,21 @@ instead of queued, any key skips the title picture, WASD steers
 instead of IJKM, M mutes, the demo shows its keys, and the lo-res display, joyport
 and key configuration screen are left out. The high score and the V and M settings are kept in
 `~/.local/share/snakebyte/`.
+
+## Mac app
+
+The same C code with a small native front end instead of SDL. Needs only Xcode or its
+command line tools, and runs on Apple silicon with macOS 14 or later.
+
+    make mac
+    open "build/Snake Byte.app"
+
+The keys are those of the native version. Also, Cmd-Q quits and Ctrl-Cmd-F switches
+between full screen (the default) and a window; macOS may keep F11 for itself. The game
+pauses when you switch to another app, and the demo stops while it cannot be seen.
+Settings are kept in `~/Library/Application Support/snakebyte/`.
+
+The app is signed for this Mac only. On another Mac, macOS will warn about it.
 
 ## Browser version
 

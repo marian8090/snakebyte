@@ -20,6 +20,30 @@ build/snakebyte: c/snakebyte.c c/data.h
 	@mkdir -p build
 	$(CC) -std=c11 -O2 -Wall -Wextra -o $@ $< $$(pkg-config --cflags --libs sdl2) -lm
 
+# Mac app. Needs only Xcode or its command line tools.
+MAC_APP = build/Snake Byte.app
+MAC_CC = clang -std=gnu11 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0
+MAC_LIBS = -framework Cocoa -framework Metal -framework QuartzCore -framework AudioToolbox
+
+mac: build/mac/snakebyte build/mac/icon.icns mac/Info.plist
+	rm -rf "$(MAC_APP)"
+	@mkdir -p "$(MAC_APP)/Contents/MacOS" "$(MAC_APP)/Contents/Resources"
+	cp mac/Info.plist "$(MAC_APP)/Contents/"
+	cp build/mac/snakebyte "$(MAC_APP)/Contents/MacOS/"
+	cp build/mac/icon.icns "$(MAC_APP)/Contents/Resources/"
+	codesign --force --sign - "$(MAC_APP)"
+
+build/mac/snakebyte: mac/main.m c/snakebyte.c c/data.h
+	@mkdir -p build/mac
+	$(MAC_CC) -Os -Wl,-dead_strip -o $@ $< $(MAC_LIBS)
+	strip $@
+
+build/mac/icon.icns: mac/icon.m mac/main.m c/snakebyte.c c/data.h
+	@mkdir -p build/mac
+	$(MAC_CC) -Wno-unused-function -o build/mac/icon $< $(MAC_LIBS)
+	build/mac/icon build/mac/icon.iconset
+	iconutil -c icns -o $@ build/mac/icon.iconset
+
 # Browser version. Needs Emscripten.
 web: build/web/index.html build/web/snakebyte.js
 
@@ -45,4 +69,4 @@ verify: all
 clean:
 	rm -rf build
 
-.PHONY: all native web deploy verify clean
+.PHONY: all native mac web deploy verify clean
