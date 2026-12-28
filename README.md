@@ -66,6 +66,8 @@ A C port for Linux, in green monochrome or color. Needs a C compiler and SDL2.
 | V | Change the screen at any time: green, green CRT, color, color CRT; the choice is saved |
 | M or Ctrl-S | Sound off/on, separately for the demo and the game; the choice is saved |
 | Esc | Pause; then Q quits, any other key continues |
+| D (menu) | Start the demo at once; it also starts after 8 seconds |
+| N (demo) | Next level; press it repeatedly to reach a higher one |
 | Q (menu) | Quit |
 | Space, N, Q (after a crash) | Try again, next level, menu |
 | Ctrl-R | Restart |

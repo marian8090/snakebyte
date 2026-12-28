@@ -59,9 +59,10 @@ static files only.
 - M mutes, separately for the demo and the game, so it cannot steer: WASD
   replaces the original's IJKM for four directions. The demo's key
   line in row 23 is not in the original, so leave that row out of comparisons.
-- The demo player (`demo_steer()`) is deliberately not the original's: it plans ahead and
-  finishes most levels. So demo scores do not count as high scores. `apple_search()` remains
-  only for the time the original's search takes, which real games need too.
+- The demo player (`demo_steer()`) is deliberately not the original's: it always has a
+  loop it could follow forever (`make_plan()`) and eats only if there is one afterwards.
+  Demo scores do not count as high scores. `apple_search()` remains only for the time the
+  original's search takes, which real games need too.
 - The web page shows the game and nothing else. Browser differences go behind
   `WEB` or `#if WEB`.
 - `mac/main.m` and `windows/main.c` define `SNAKEBYTE_NO_SDL` and include `c/snakebyte.c`, which
