@@ -2,6 +2,8 @@
  * demo above all windows until there is any input. The Omarchy plugin in omarchy/
  * starts it. It uses the drawing code of the SDL version, but draws into memory and
  * hands the picture to Wayland itself, as SDL cannot make such a surface.
+ * V (next video mode) and N (next level) do not end it. It reports each of them with
+ * a line "key", and a new video mode with "view=0" to "view=3".
  *
  *   snakebyte-saver [--view 0-3] [--exact 0|1] [--sound 0|1] [--blank 0|1] [--monitor NAME]
  */
@@ -16,6 +18,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <wayland-client.h>
+#include <xkbcommon/xkbcommon.h>
 #include "layer-shell.h"
 #include "viewporter.h"
 
@@ -64,20 +67,47 @@ static void give_up(const char *what)
 }
 
 /* ------------------------------------------------------------------ */
-/* Input: anything ends the screensaver                                */
+/* Input: anything but V and N ends the screensaver                     */
 
 static void ignore() {}
 
+enum { MAX_PRESSES = 32 };
+static int presses[MAX_PRESSES], num_presses;   /* for the game */
+static struct xkb_context *xkb;
+static struct xkb_state *keys;
+
 static void on_key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t time, uint32_t key, uint32_t state)
 {
-    (void)d; (void)k; (void)serial; (void)time; (void)key;
-    if (state == WL_KEYBOARD_KEY_STATE_PRESSED) stop("key");
+    (void)d; (void)k; (void)serial; (void)time;
+    if (state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
+    xkb_keysym_t sym = keys ? xkb_state_key_get_one_sym(keys, key + 8) : 0;
+    int game_key = sym == XKB_KEY_v || sym == XKB_KEY_V ? SDLK_v : sym == XKB_KEY_n || sym == XKB_KEY_N ? SDLK_n : 0;
+    if (!game_key) stop("other key");
+    printf("key\n");
+    if (num_presses < MAX_PRESSES) presses[num_presses++] = game_key;
 }
 
 static void on_keymap(void *d, struct wl_keyboard *k, uint32_t format, int32_t fd, uint32_t size)
 {
-    (void)d; (void)k; (void)format; (void)size;
+    (void)d; (void)k;
+    char *text = format == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 ? mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
     close(fd);
+    if (text == MAP_FAILED) return;
+    if (!xkb) xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    struct xkb_keymap *map = xkb ? xkb_keymap_new_from_buffer(xkb, text, strnlen(text, size), XKB_KEYMAP_FORMAT_TEXT_V1,
+                                                              XKB_KEYMAP_COMPILE_NO_FLAGS) : NULL;
+    munmap(text, size);
+    if (!map) return;
+    xkb_state_unref(keys);
+    keys = xkb_state_new(map);
+    xkb_keymap_unref(map);
+}
+
+static void on_modifiers(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t down, uint32_t latched,
+                         uint32_t locked, uint32_t layout)
+{
+    (void)d; (void)k; (void)serial;
+    if (keys) xkb_state_update_mask(keys, down, latched, locked, 0, 0, layout);
 }
 
 static double start_x, start_y;              /* where the pointer was */
@@ -119,7 +149,7 @@ static void on_touch(void *d, struct wl_touch *t, uint32_t serial, uint32_t time
 }
 
 static const struct wl_keyboard_listener keyboard_events = {
-    .keymap = on_keymap, .enter = ignore, .leave = ignore, .key = on_key, .modifiers = ignore, .repeat_info = ignore};
+    .keymap = on_keymap, .enter = ignore, .leave = ignore, .key = on_key, .modifiers = on_modifiers, .repeat_info = ignore};
 static const struct wl_pointer_listener pointer_events = {
     .enter = on_enter, .leave = ignore, .motion = on_motion, .button = on_button, .axis = on_axis, .frame = ignore,
     .axis_source = ignore, .axis_stop = ignore, .axis_discrete = ignore};
@@ -271,18 +301,22 @@ static void wait_wayland(double ms)
     if (wl_display_dispatch_pending(display) < 0) stop("disconnected");
 }
 
-/* Never an event for the game: input stops the program. While the screen is off,
- * pictures are not shown, and the demo waits. */
+/* The only events for the game are V and N. While the screen is off, pictures are
+ * not shown, and the demo waits. */
 static int next_event(SDL_Event *e, double ms)
 {
-    (void)e;
-    wait_wayland(fmax(ms, 0));
+    if (!num_presses) wait_wayland(fmax(ms, 0));
     while (waiting && now_ms() - shown_at > 2000) {
         if (audio) SDL_PauseAudioDevice(audio, 1);
         wait_wayland(-1);
         if (audio && !waiting) SDL_PauseAudioDevice(audio, 0);
     }
-    return 0;
+    if (!num_presses) return 0;
+    memset(e, 0, sizeof *e);
+    e->type = SDL_KEYDOWN;
+    e->key.keysym.sym = presses[0];
+    memmove(presses, presses + 1, sizeof *presses * (size_t)--num_presses);
+    return 1;
 }
 
 /* Hand over the picture, and say which rows of it are new. */

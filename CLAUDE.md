@@ -85,8 +85,9 @@ static files only.
 
 - `linux/saver.c` defines `SNAKEBYTE_SAVER` and includes `c/snakebyte.c`. It keeps SDL's drawing
   and sound but draws into memory (SDL's software renderer) and shows the picture on a
-  layer-shell surface itself. There is no SDL window: `window` is NULL. Any input ends it, and
-  while the screen is off (no frame callbacks) the demo waits.
+  layer-shell surface itself. There is no SDL window: `window` is NULL. Any input ends it
+  except V and N, which are deliberately not shown on the screen. `Service.qml` must hear of them
+  ("key" on stdout), or its idle monitor would end the screensaver. While the screen is off (no frame callbacks) the demo waits.
 
 ## Timing and sound
 

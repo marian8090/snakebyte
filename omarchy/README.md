@@ -1,7 +1,8 @@
 # Snake Byte Screen Saver
 
 A plugin for the Omarchy shell: the demo of Snake Byte plays itself above all windows until
-you press a key, click, scroll or move the pointer.
+you press a key, click, scroll or move the pointer. Two keys do not end it: V changes the video
+mode (and remembers it), N goes to the next level.
 
     make install-saver
     omarchy plugin enable io.github.marian8090.snakebyte --section right

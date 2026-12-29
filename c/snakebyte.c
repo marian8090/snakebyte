@@ -846,6 +846,10 @@ static void load_settings(void)
 
 static void save_settings(void)
 {
+#if SAVER                                       /* its plugin keeps the settings */
+    printf("view=%d\n", view);
+    return;
+#endif
     FILE *f = high_score_path[0] ? fopen(high_score_path, "w") : NULL;
     if (!f) return;
     fprintf(f, "%u\n%d\n%d\n", high_score, view, get_mutes());

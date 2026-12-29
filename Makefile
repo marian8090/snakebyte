@@ -46,7 +46,7 @@ build/saver/snakebyte-saver: linux/saver.c linux/wlr-layer-shell-unstable-v1.xml
 	wayland-scanner client-header $(WAYLAND_XML)/stable/viewporter/viewporter.xml build/saver/viewporter.h
 	wayland-scanner private-code $(WAYLAND_XML)/stable/viewporter/viewporter.xml build/saver/viewporter.c
 	$(CC) -std=gnu11 -O3 -Wall -Wextra -Ibuild/saver -o $@ $< build/saver/*.c \
-	    $$(pkg-config --cflags --libs sdl2 wayland-client) -lm
+	    $$(pkg-config --cflags --libs sdl2 wayland-client xkbcommon) -lm
 
 # Then: omarchy plugin enable io.github.marian8090.snakebyte
 install-saver: saver
